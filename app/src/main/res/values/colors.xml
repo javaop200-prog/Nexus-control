@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="mono_bg_top">#FF121212</color>
+    <color name="mono_bg_bottom">#FF161616</color>
+    <color name="mono_surface">#FF1D1D1D</color>
+    <color name="mono_surface_elevated">#FF242424</color>
+    <color name="mono_border">#FF2E2E2E</color>
+    <color name="mono_silver">#FF9E9E9E</color>
+    <color name="mono_text_secondary">#FF8E8E93</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

@@ -1,0 +1,718 @@
+package com.example
+
+import android.view.KeyEvent
+import android.view.MotionEvent
+import androidx.compose.ui.graphics.Color
+import com.example.data.ProfileJsonSerializer
+import com.example.input.InputDispatcher
+import com.example.input.KeyEventMetadata
+import com.example.input.VirtualPointerTable
+import com.example.input.executeMacroSequence
+import com.example.model.AppTheme
+import com.example.model.CameraLookMode
+import com.example.model.ControlProfile
+import com.example.model.ControlType
+import com.example.model.CursorMode
+import com.example.model.MacroExecutionMode
+import com.example.model.MacroSlot
+import com.example.model.MouseKeyCodes
+import com.example.model.OverlayControl
+import com.example.model.OverlayInputMode
+import com.example.model.OverlaySettings
+import com.example.overlay.MbCameraDeltaFilter
+import com.example.overlay.computePhysicalMouseStepDelta
+import com.example.ui.theme.paletteForTheme
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.concurrent.atomic.AtomicBoolean
+
+class ExampleUnitTest {
+
+    @Test
+    fun simultaneousModeLocksEffectiveDelayToZero() {
+        val control = OverlayControl(
+            type = ControlType.MACRO,
+            name = "Burst",
+            simultaneousMode = true,
+            macroExecutionMode = MacroExecutionMode.SEQUENTIAL,
+            macroDelayMs = 240,
+            macroSlots = listOf(
+                MacroSlot(keyCode = KeyEvent.KEYCODE_Q, delayMs = 0),
+                MacroSlot(keyCode = KeyEvent.KEYCODE_1, delayMs = 180, useCustomDelay = true),
+                MacroSlot(keyCode = KeyEvent.KEYCODE_E, delayMs = 95, useCustomDelay = false)
+            )
+        )
+
+        assertTrue(control.isSimultaneousMode())
+        assertEquals(MacroExecutionMode.SIMULTANEOUS, control.effectiveMacroExecutionMode())
+        assertEquals(0, control.effectiveMacroDelayMs())
+        val effectiveSlots = control.effectiveMacroSlots()
+        assertEquals(3, effectiveSlots.size)
+        assertTrue(effectiveSlots.all { it.delayMs == 0 })
+    }
+
+    @Test
+    fun sequentialModeAppliesGlobalDelayAndRespectsCustomOverrides() {
+        val control = OverlayControl(
+            type = ControlType.MACRO,
+            name = "Combo",
+            simultaneousMode = false,
+            macroExecutionMode = MacroExecutionMode.SEQUENTIAL,
+            macroDelayMs = 137,
+            macroSlots = listOf(
+                MacroSlot(keyCode = KeyEvent.KEYCODE_W, delayMs = 50, useCustomDelay = true),
+                MacroSlot(keyCode = KeyEvent.KEYCODE_SPACE, delayMs = 0, useCustomDelay = false),
+                MacroSlot(keyCode = KeyEvent.KEYCODE_Q, delayMs = 42, useCustomDelay = true),
+                MacroSlot(keyCode = KeyEvent.KEYCODE_E, delayMs = 25, useCustomDelay = false)
+            )
+        )
+
+        assertFalse(control.isSimultaneousMode())
+        assertEquals(MacroExecutionMode.SEQUENTIAL, control.effectiveMacroExecutionMode())
+        assertEquals(137, control.effectiveMacroDelayMs())
+
+        val effectiveSlots = control.effectiveMacroSlots()
+        assertEquals(listOf(0, 137, 42, 137), effectiveSlots.map { it.delayMs })
+    }
+
+    @Test
+    fun serializerPersistsMacroFieldsAndMigratesLegacySequentialProfiles() {
+        val legacyJson = """
+            {
+              "id": "legacy-1",
+              "name": "Legacy Macro",
+              "controls": [
+                {
+                  "id": "c-1",
+                  "type": "MACRO",
+                  "name": "OldCombo",
+                  "keyCode": 45,
+                  "macroExecutionMode": "SEQUENTIAL",
+                  "macroSlots": [
+                    { "keyCode": 45, "delayMs": 0 },
+                    { "keyCode": 33, "delayMs": 85 }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = ProfileJsonSerializer.fromJson(legacyJson).getOrThrow()
+        val migrated = parsed.controls.single()
+        assertEquals(false, migrated.simultaneousMode)
+        assertEquals(0, migrated.macroDelayMs)
+        assertEquals(MacroExecutionMode.SEQUENTIAL, migrated.effectiveMacroExecutionMode())
+        assertTrue(migrated.macroSlots[1].useCustomDelay)
+        assertEquals(listOf(0, 85), migrated.effectiveMacroSlots().map { it.delayMs })
+
+        val modernProfile = ControlProfile(
+            id = "modern-1",
+            name = "Modern Macro",
+            controls = listOf(
+                OverlayControl(
+                    id = "c-2",
+                    type = ControlType.MACRO,
+                    name = "FastMacro",
+                    simultaneousMode = false,
+                    macroExecutionMode = MacroExecutionMode.SEQUENTIAL,
+                    macroDelayMs = 19,
+                    macroSlots = listOf(
+                        MacroSlot(keyCode = KeyEvent.KEYCODE_1, delayMs = 0),
+                        MacroSlot(keyCode = KeyEvent.KEYCODE_2, delayMs = 19, useCustomDelay = false),
+                        MacroSlot(keyCode = KeyEvent.KEYCODE_3, delayMs = 310, useCustomDelay = true)
+                    )
+                )
+            )
+        )
+
+        val encoded = ProfileJsonSerializer.toJson(modernProfile)
+        assertTrue(encoded.contains("\"simultaneousMode\": false"))
+        assertTrue(encoded.contains("\"macroDelayMs\": 19"))
+
+        val roundTripped = ProfileJsonSerializer.fromJson(encoded).getOrThrow().controls.single()
+        assertEquals(false, roundTripped.simultaneousMode)
+        assertEquals(19, roundTripped.macroDelayMs)
+        assertEquals(listOf(0, 19, 310), roundTripped.effectiveMacroSlots().map { it.delayMs })
+    }
+
+    @Test
+    fun appThemesDefaultToMonochromeAndProvideFiveDistinctGlowingPalettes() {
+        assertEquals(5, AppTheme.entries.size)
+        assertEquals(AppTheme.MONOCHROME, OverlaySettings().appTheme)
+
+        val monoPalette = paletteForTheme(AppTheme.MONOCHROME)
+        assertTrue(monoPalette.isMonochrome)
+
+        val colorThemes = listOf(
+            AppTheme.NEON_GREEN,
+            AppTheme.CRIMSON_ORANGE,
+            AppTheme.CYBER_PURPLE,
+            AppTheme.ARCTIC_CYAN
+        )
+        val colorPalettes = colorThemes.map { paletteForTheme(it) }
+
+        colorPalettes.forEach { palette ->
+            assertFalse(palette.isMonochrome)
+            assertNotEquals(Color.Transparent, palette.heroGlowColor)
+            assertNotEquals(Color.Transparent, palette.primaryButtonGlow)
+        }
+
+        assertEquals(5, AppTheme.entries.map { paletteForTheme(it).accent }.toSet().size)
+        assertEquals(5, AppTheme.entries.map { paletteForTheme(it).backgroundTop }.toSet().size)
+        assertEquals(5, AppTheme.entries.map { paletteForTheme(it).primaryButtonGlow }.toSet().size)
+    }
+
+    @Test
+    fun cameraCursorUsesDedicatedNonConflictingPointerId() {
+        assertEquals(9, KeyEventMetadata.CAMERA_TOUCH_POINTER_ID)
+        assertNotEquals(0, KeyEventMetadata.CAMERA_TOUCH_POINTER_ID)
+        assertNotEquals(1, KeyEventMetadata.CAMERA_TOUCH_POINTER_ID)
+        assertNotEquals(
+            KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID,
+            KeyEventMetadata.CAMERA_TOUCH_POINTER_ID
+        )
+    }
+
+    @Test
+    fun cameraDragBoundsUseRightHalfWithTenPercentEdgeMargins() {
+        val bounds = com.example.overlay.computeCameraDragBounds(screenWidthPx = 2000, screenHeightPx = 1000)
+        assertEquals(1500f, bounds.anchorX, 1f)
+        assertEquals(500f, bounds.anchorY, 1f)
+        assertTrue(bounds.minX > 1000f && bounds.minX < bounds.anchorX)
+        assertTrue(bounds.maxX > bounds.anchorX && bounds.maxX < 1960f)
+        assertTrue(bounds.minY > 50f && bounds.minY < bounds.anchorY)
+        assertTrue(bounds.maxY > bounds.anchorY && bounds.maxY < 950f)
+    }
+
+    @Test
+    fun cameraLookModeDefaultsToNativeMouseAndSupportsTouchDrag() {
+        assertEquals(CameraLookMode.NATIVE_MOUSE, OverlaySettings().cameraLookMode)
+        assertEquals(listOf(CameraLookMode.NATIVE_MOUSE, CameraLookMode.TOUCH_DRAG), CameraLookMode.entries)
+    }
+
+    @Test
+    fun overlayInputModeCyclesThroughABCInOrderAndResolvesSettings() {
+        val modeA = OverlayInputMode.MODE_A_NATIVE_MOUSE
+        val modeB = modeA.next()
+        val modeC = modeB.next()
+        val wrappedA = modeC.next()
+
+        assertEquals(OverlayInputMode.MODE_B_TOUCH_DRAG, modeB)
+        assertEquals(OverlayInputMode.MODE_C_VIRTUAL_MOUSE, modeC)
+        assertEquals(OverlayInputMode.MODE_A_NATIVE_MOUSE, wrappedA)
+
+        assertEquals("M-A", modeA.badgeLabel)
+        assertEquals("M-B", modeB.badgeLabel)
+        assertEquals("M-C", modeC.badgeLabel)
+
+        assertEquals(
+            modeA,
+            OverlaySettings(
+                cursorMode = CursorMode.CAMERA,
+                cameraLookMode = CameraLookMode.NATIVE_MOUSE
+            ).resolveOverlayInputMode()
+        )
+        assertEquals(
+            modeB,
+            OverlaySettings(
+                cursorMode = CursorMode.CAMERA,
+                cameraLookMode = CameraLookMode.TOUCH_DRAG
+            ).resolveOverlayInputMode()
+        )
+        assertEquals(
+            modeC,
+            OverlaySettings(
+                cursorMode = CursorMode.VISIBLE,
+                cameraLookMode = CameraLookMode.TOUCH_DRAG
+            ).resolveOverlayInputMode()
+        )
+    }
+
+    @Test
+    fun physicalMouseDeltaReaderPrefersRelativeAxesAndFallsBackCleanly() {
+        val out = FloatArray(2)
+
+        // 1. Non-zero AXIS_RELATIVE_X/Y wins even when absolute coordinates are clamped/identical
+        assertTrue(
+            computePhysicalMouseStepDelta(
+                relX = 14.5f,
+                relY = -6.25f,
+                curX = 1920f,
+                curY = 540f,
+                lastX = 1920f,
+                lastY = 540f,
+                hasLastPosition = true,
+                out = out
+            )
+        )
+        assertEquals(14.5f, out[0], 0.001f)
+        assertEquals(-6.25f, out[1], 0.001f)
+
+        // 2. When relative axes return 0f, fall back to (curX - lastX, curY - lastY)
+        assertTrue(
+            computePhysicalMouseStepDelta(
+                relX = 0f,
+                relY = 0f,
+                curX = 612f,
+                curY = 390f,
+                lastX = 600f,
+                lastY = 405f,
+                hasLastPosition = true,
+                out = out
+            )
+        )
+        assertEquals(12f, out[0], 0.001f)
+        assertEquals(-15f, out[1], 0.001f)
+
+        // 3. Initial sample with 0f relative axes and no prior baseline does not teleport-jump
+        assertFalse(
+            computePhysicalMouseStepDelta(
+                relX = 0f,
+                relY = 0f,
+                curX = 960f,
+                curY = 540f,
+                lastX = 0f,
+                lastY = 0f,
+                hasLastPosition = false,
+                out = out
+            )
+        )
+        assertEquals(0f, out[0], 0.001f)
+        assertEquals(0f, out[1], 0.001f)
+
+        // 4. Non-finite relative inputs sanitize safely to fallback
+        assertTrue(
+            computePhysicalMouseStepDelta(
+                relX = Float.NaN,
+                relY = Float.POSITIVE_INFINITY,
+                curX = 505f,
+                curY = 302f,
+                lastX = 500f,
+                lastY = 300f,
+                hasLastPosition = true,
+                out = out
+            )
+        )
+        assertEquals(5f, out[0], 0.001f)
+        assertEquals(2f, out[1], 0.001f)
+    }
+
+    @Test
+    fun sequentialMacroExecutesAllNonEmptySlotsWithDownUpAndIndividualDelays() = runBlocking {
+        val isRunning = AtomicBoolean(false)
+        val events = mutableListOf<Triple<Int, Boolean, Long>>()
+        val startNs = System.nanoTime()
+
+        val slots = listOf(
+            MacroSlot(keyCode = KeyEvent.KEYCODE_Q, delayMs = 0),
+            MacroSlot(keyCode = MouseKeyCodes.KEY_NONE, delayMs = 50),
+            MacroSlot(keyCode = KeyEvent.KEYCODE_E, delayMs = 18),
+            MacroSlot(keyCode = MouseKeyCodes.MOUSE_LMB, delayMs = 12)
+        )
+
+        val ran = executeMacroSequence(
+            slots = slots,
+            mode = MacroExecutionMode.SEQUENTIAL,
+            isRunning = isRunning,
+            tapHoldMs = 12L,
+            onAction = { keyCode, pressed, _, _ ->
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                events.add(Triple(keyCode, pressed, elapsedMs))
+            }
+        )
+
+        assertTrue(ran)
+        assertFalse(isRunning.get())
+
+        // All 3 non-empty slots fired DOWN then UP automatically from a single call
+        assertEquals(
+            listOf(
+                KeyEvent.KEYCODE_Q to true,
+                KeyEvent.KEYCODE_Q to false,
+                KeyEvent.KEYCODE_E to true,
+                KeyEvent.KEYCODE_E to false,
+                MouseKeyCodes.MOUSE_LMB to true,
+                MouseKeyCodes.MOUSE_LMB to false
+            ),
+            events.map { it.first to it.second }
+        )
+
+        // Verify per-slot delay happened between slot 1 UP and slot 2 DOWN, and tap hold gap happened between DOWN and UP
+        val qUpMs = events[1].third
+        val eDownMs = events[2].third
+        val eUpMs = events[3].third
+        val lmbDownMs = events[4].third
+        assertTrue("Expected >= 14ms delay before KEYCODE_E, was ${eDownMs - qUpMs}ms", (eDownMs - qUpMs) >= 14L)
+        assertTrue("Expected >= 8ms hold on KEYCODE_E, was ${eUpMs - eDownMs}ms", (eUpMs - eDownMs) >= 8L)
+        assertTrue("Expected >= 8ms delay before MOUSE_LMB, was ${lmbDownMs - eUpMs}ms", (lmbDownMs - eUpMs) >= 8L)
+    }
+
+    @Test
+    fun simultaneousMacroTriggersAllNonEmptyKeysTogetherAndReleasesCleanly() = runBlocking {
+        val isRunning = AtomicBoolean(false)
+        val events = mutableListOf<Pair<Int, Boolean>>()
+        val slots = listOf(
+            MacroSlot(keyCode = MouseKeyCodes.MOUSE_RMB, delayMs = 200),
+            MacroSlot(keyCode = KeyEvent.KEYCODE_SHIFT_LEFT, delayMs = 300),
+            MacroSlot(keyCode = KeyEvent.KEYCODE_SPACE, delayMs = 150)
+        )
+
+        val ran = executeMacroSequence(
+            slots = slots,
+            mode = MacroExecutionMode.SIMULTANEOUS,
+            isRunning = isRunning,
+            tapHoldMs = 10L,
+            onAction = { keyCode, pressed, _, _ ->
+                events.add(keyCode to pressed)
+            }
+        )
+
+        assertTrue(ran)
+        assertFalse(isRunning.get())
+        assertEquals(
+            listOf(
+                MouseKeyCodes.MOUSE_RMB to true,
+                KeyEvent.KEYCODE_SHIFT_LEFT to true,
+                KeyEvent.KEYCODE_SPACE to true,
+                KeyEvent.KEYCODE_SPACE to false,
+                KeyEvent.KEYCODE_SHIFT_LEFT to false,
+                MouseKeyCodes.MOUSE_RMB to false
+            ),
+            events
+        )
+    }
+
+    @Test
+    fun macroIsRunningGuardPreventsOverlappingDoubleTapsAndResetsInFinally() = runBlocking {
+        val isRunning = AtomicBoolean(false)
+        val firstStarted = CompletableDeferred<Unit>()
+        val allowFinish = CompletableDeferred<Unit>()
+        val firedKeys = mutableListOf<Int>()
+
+        val slots = listOf(
+            MacroSlot(keyCode = KeyEvent.KEYCODE_1, delayMs = 0),
+            MacroSlot(keyCode = KeyEvent.KEYCODE_2, delayMs = 10)
+        )
+
+        val job1 = launch(Dispatchers.IO) {
+            executeMacroSequence(
+                slots = slots,
+                mode = MacroExecutionMode.SEQUENTIAL,
+                isRunning = isRunning,
+                tapHoldMs = 5L,
+                onAction = { keyCode, pressed, _, _ ->
+                    if (pressed) {
+                        synchronized(firedKeys) { firedKeys.add(keyCode) }
+                        if (keyCode == KeyEvent.KEYCODE_1) {
+                            firstStarted.complete(Unit)
+                            allowFinish.await()
+                        }
+                    }
+                }
+            )
+        }
+
+        firstStarted.await()
+        assertTrue(isRunning.get())
+
+        // Rapid accidental second tap while first sequence is still active must be ignored
+        val overlappingRun = executeMacroSequence(
+            slots = slots,
+            mode = MacroExecutionMode.SEQUENTIAL,
+            isRunning = isRunning,
+            tapHoldMs = 5L,
+            onAction = { keyCode, pressed, _, _ ->
+                if (pressed) synchronized(firedKeys) { firedKeys.add(keyCode) }
+            }
+        )
+        assertFalse(overlappingRun)
+
+        allowFinish.complete(Unit)
+        job1.join()
+
+        assertFalse(isRunning.get())
+        assertEquals(listOf(KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_2), firedKeys)
+
+        // Verify finally resets isRunning even if an action throws
+        val throwGuard = AtomicBoolean(false)
+        runCatching {
+            executeMacroSequence(
+                slots = slots,
+                mode = MacroExecutionMode.SEQUENTIAL,
+                isRunning = throwGuard,
+                tapHoldMs = 5L,
+                onAction = { _, _, _, _ -> error("boom") }
+            )
+        }
+        assertFalse(throwGuard.get())
+    }
+
+    @Test
+    fun minecraftNativeMousePipelineRemainsIsolatedAndUsesMouseSource() {
+        val minecraftSettings = OverlaySettings(
+            virtualCursorEnabled = true,
+            cursorMode = CursorMode.CAMERA,
+            cameraLookMode = CameraLookMode.NATIVE_MOUSE
+        )
+        val policy = minecraftSettings.resolveInputRoutingPolicy(isEditMode = false, isHudVisible = true)
+
+        assertTrue(policy.isMinecraftNativeMouseActive)
+        assertFalse(policy.universalTouchDragEnabled)
+        assertTrue(policy.suppressBackgroundTouchDrag)
+        assertFalse(policy.suppressMouseEventsForTouchCamera)
+        assertTrue(policy.useSourceMousePointers)
+    }
+
+    @Test
+    fun universalModeBUsesSourceMousePcOrbitWithIsolatedPointerId() {
+        val universalCameraSettings = OverlaySettings(
+            virtualCursorEnabled = true,
+            cursorMode = CursorMode.CAMERA,
+            cameraLookMode = CameraLookMode.TOUCH_DRAG
+        )
+        val policy = universalCameraSettings.resolveInputRoutingPolicy(isEditMode = false, isHudVisible = true)
+
+        assertFalse(policy.isMinecraftNativeMouseActive)
+        assertTrue(policy.universalTouchDragEnabled)
+        assertTrue(policy.suppressBackgroundTouchDrag)
+        assertFalse(policy.suppressMouseEventsForTouchCamera)
+        assertTrue(policy.useSourceMousePointers)
+        assertEquals(2, KeyEventMetadata.MB_CAMERA_MOUSE_POINTER_ID)
+        assertTrue(KeyEventMetadata.MB_CAMERA_MOUSE_POINTER_ID !in 0..1)
+        assertTrue(KeyEventMetadata.MB_CAMERA_MOUSE_POINTER_ID !in 8..15)
+    }
+
+    @Test
+    fun normalCursorAndKeyboardModeUnderUniversalSettingsSuppressTouchDragAndUseMouseSource() {
+        val normalCursorUnderUniversal = OverlaySettings(
+            virtualCursorEnabled = true,
+            cursorMode = CursorMode.VISIBLE,
+            cameraLookMode = CameraLookMode.TOUCH_DRAG
+        ).resolveInputRoutingPolicy(isEditMode = false, isHudVisible = true)
+
+        assertFalse(normalCursorUnderUniversal.isMinecraftNativeMouseActive)
+        assertFalse(normalCursorUnderUniversal.universalTouchDragEnabled)
+        assertTrue(normalCursorUnderUniversal.suppressBackgroundTouchDrag)
+        assertFalse(normalCursorUnderUniversal.suppressMouseEventsForTouchCamera)
+        assertTrue(normalCursorUnderUniversal.useSourceMousePointers)
+
+        val keyboardModeUnderUniversal = OverlaySettings(
+            virtualCursorEnabled = false,
+            cursorMode = CursorMode.CAMERA,
+            cameraLookMode = CameraLookMode.TOUCH_DRAG
+        ).resolveInputRoutingPolicy(isEditMode = false, isHudVisible = true)
+
+        assertFalse(keyboardModeUnderUniversal.isMinecraftNativeMouseActive)
+        assertFalse(keyboardModeUnderUniversal.universalTouchDragEnabled)
+        assertTrue(keyboardModeUnderUniversal.suppressBackgroundTouchDrag)
+        assertFalse(keyboardModeUnderUniversal.suppressMouseEventsForTouchCamera)
+        assertTrue(keyboardModeUnderUniversal.useSourceMousePointers)
+
+        val editModeUnderUniversal = OverlaySettings(
+            virtualCursorEnabled = true,
+            cursorMode = CursorMode.CAMERA,
+            cameraLookMode = CameraLookMode.TOUCH_DRAG
+        ).resolveInputRoutingPolicy(isEditMode = true, isHudVisible = true)
+
+        assertFalse(editModeUnderUniversal.universalTouchDragEnabled)
+        assertTrue(editModeUnderUniversal.suppressBackgroundTouchDrag)
+        assertTrue(editModeUnderUniversal.useSourceMousePointers)
+    }
+
+    @Test
+    fun virtualPointerTableIsolatesMbSlotsAndRejectsReservedMaIds() {
+        val table = VirtualPointerTable()
+        assertEquals(10, KeyEventMetadata.MB_PRIMARY_POINTER_ID)
+        assertEquals(11, KeyEventMetadata.MB_SECONDARY_POINTER_ID)
+        assertEquals(12, KeyEventMetadata.MB_POOL_MIN_POINTER_ID)
+        assertEquals(15, KeyEventMetadata.MB_POOL_MAX_POINTER_ID)
+
+        assertTrue(table.isSlotForbidden(0))
+        assertTrue(table.isSlotForbidden(1))
+        assertEquals(null, table.down(0, 100f, 100f, 1_000L))
+        assertEquals(null, table.down(1, 200f, 200f, 1_001L))
+        assertEquals(0, table.activeCount())
+
+        val slot1 = table.allocateDynamicMbSlot()
+        assertEquals(12, slot1)
+        table.down(slot1!!, 300f, 300f, 1_010L)
+        val slot2 = table.allocateDynamicMbSlot()
+        assertEquals(13, slot2)
+    }
+
+    @Test
+    fun virtualPointerTableComposesConcurrentMultiTouchWithMonotonicTimestamps() {
+        val table = VirtualPointerTable()
+
+        val camDown = table.down(KeyEventMetadata.CAMERA_TOUCH_POINTER_ID, 900f, 360f, 1_000L)!!
+        assertEquals(MotionEvent.ACTION_DOWN, camDown.action)
+        assertEquals(1, camDown.pointerCount)
+        assertEquals(1_000L, camDown.downTime)
+        assertEquals(1_000L, camDown.eventTime)
+
+        val mbDown = table.down(KeyEventMetadata.MB_PRIMARY_POINTER_ID, 420f, 240f, 1_005L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_DOWN, mbDown.action and MotionEvent.ACTION_MASK)
+        assertEquals(1, (mbDown.action and MotionEvent.ACTION_POINTER_INDEX_MASK) shr MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        assertEquals(2, mbDown.pointerCount)
+        assertEquals(listOf(9, 10), mbDown.pointers.map { it.pointerId })
+        assertEquals(1_000L, mbDown.downTime)
+        assertTrue(mbDown.eventTime >= 1_005L)
+
+        // Move MB pointer even if caller passes a slightly stale clock value -> timestamp must stay monotonic
+        val mbMove = table.move(KeyEventMetadata.MB_PRIMARY_POINTER_ID, 460f, 260f, 999L)!!
+        assertEquals(MotionEvent.ACTION_MOVE, mbMove.action)
+        assertEquals(2, mbMove.pointerCount)
+        assertEquals(900f, mbMove.pointers[0].x, 0.01f)
+        assertEquals(460f, mbMove.pointers[1].x, 0.01f)
+        assertTrue(mbMove.eventTime >= mbDown.eventTime)
+
+        // Lift camera pointer (index 0) while MB pointer remains held
+        val camUp = table.up(KeyEventMetadata.CAMERA_TOUCH_POINTER_ID, 900f, 360f, 1_020L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_UP, camUp.action and MotionEvent.ACTION_MASK)
+        assertEquals(0, (camUp.action and MotionEvent.ACTION_POINTER_INDEX_MASK) shr MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        assertEquals(0f, camUp.pointers[0].pressure, 0.001f)
+        assertEquals(1f, camUp.pointers[1].pressure, 0.001f)
+
+        // Lift remaining MB pointer -> final ACTION_UP
+        val mbUp = table.up(KeyEventMetadata.MB_PRIMARY_POINTER_ID, 460f, 260f, 1_040L)!!
+        assertEquals(MotionEvent.ACTION_UP, mbUp.action)
+        assertEquals(1, mbUp.pointerCount)
+        assertEquals(0f, mbUp.pointers[0].pressure, 0.001f)
+        assertEquals(0, table.activeCount())
+    }
+
+    @Test
+    fun virtualPointerTableFlushRangeReleasesOnlyMbPointersAndResetsCleanly() {
+        val table = VirtualPointerTable()
+        table.down(KeyEventMetadata.CAMERA_TOUCH_POINTER_ID, 900f, 360f, 2_000L)
+        table.down(KeyEventMetadata.MB_PRIMARY_POINTER_ID, 200f, 200f, 2_010L)
+        table.down(KeyEventMetadata.MB_SECONDARY_POINTER_ID, 250f, 250f, 2_020L)
+        table.down(12, 300f, 300f, 2_030L)
+        assertEquals(listOf(9, 10, 11, 12), table.activePointerIds())
+
+        val mbFlush = table.flushRange(
+            minPointerId = KeyEventMetadata.MB_PRIMARY_POINTER_ID,
+            maxPointerId = KeyEventMetadata.MB_POOL_MAX_POINTER_ID,
+            nowMs = 2_050L
+        )
+        assertEquals(3, mbFlush.size)
+        assertTrue(mbFlush.all { (it.action and MotionEvent.ACTION_MASK) == MotionEvent.ACTION_POINTER_UP })
+        assertEquals(listOf(9), table.activePointerIds())
+
+        val finalFlush = table.flushAll(2_100L)
+        assertEquals(1, finalFlush.size)
+        assertEquals(MotionEvent.ACTION_UP, finalFlush[0].action)
+        assertEquals(0, table.activeCount())
+    }
+
+    @Test
+    fun clickPulseHoldMeetsMinimumRegistrationThreshold() {
+        assertTrue(InputDispatcher.MIN_CLICK_PULSE_HOLD_MS in 35L..50L)
+        assertEquals(40L, InputDispatcher.MIN_CLICK_PULSE_HOLD_MS)
+        assertEquals(40L, InputDispatcher.MACRO_TAP_HOLD_MS)
+    }
+
+    @Test
+    fun mbCameraDeltaFilterClampsSpikesSmoothsAndHandlesNonFiniteValues() {
+        val filter = MbCameraDeltaFilter()
+        val out = FloatArray(2)
+
+        assertTrue(filter.filter(500f, -500f, out))
+        assertTrue(kotlin.math.abs(out[0]) <= MbCameraDeltaFilter.DEFAULT_MAX_FRAME_DELTA_PX)
+        assertTrue(kotlin.math.abs(out[1]) <= MbCameraDeltaFilter.DEFAULT_MAX_FRAME_DELTA_PX)
+        assertTrue(out[0] > 0f)
+        assertTrue(out[1] < 0f)
+
+        // Reset clears residual smoothing tail cleanly
+        filter.reset()
+        assertFalse(filter.filter(Float.NaN, Float.POSITIVE_INFINITY, out))
+        assertEquals(0f, out[0], 0.001f)
+        assertEquals(0f, out[1], 0.001f)
+
+        // Normal smooth frame emits partial delta and carries residual forward
+        assertTrue(filter.filter(20f, -10f, out))
+        val firstX = out[0]
+        assertTrue(firstX > 0f && firstX < 20f)
+        assertTrue(filter.filter(0f, 0f, out))
+        assertTrue(out[0] > 0f)
+    }
+
+    @Test
+    fun modeCVisibleCursorEmitsFullHoverAndButtonLifecycleSequence() {
+        assertEquals(
+            listOf(
+                MotionEvent.ACTION_HOVER_EXIT,
+                MotionEvent.ACTION_DOWN,
+                MotionEvent.ACTION_BUTTON_PRESS,
+                MotionEvent.ACTION_BUTTON_RELEASE,
+                MotionEvent.ACTION_UP,
+                MotionEvent.ACTION_HOVER_ENTER
+            ),
+            InputDispatcher.resolveVisibleCursorMouseButtonSequence()
+        )
+    }
+
+    @Test
+    fun singleTapSequentialMacroRunsAllSlotsAndHonorsCancellation() = runBlocking {
+        val isRunning = AtomicBoolean(false)
+        val events = mutableListOf<Pair<Int, Boolean>>()
+        val slots = listOf(
+            MacroSlot(keyCode = KeyEvent.KEYCODE_1, delayMs = 0),
+            MacroSlot(keyCode = KeyEvent.KEYCODE_E, delayMs = 5),
+            MacroSlot(keyCode = KeyEvent.KEYCODE_SPACE, delayMs = 5)
+        )
+        val ran = executeMacroSequence(
+            slots = slots,
+            mode = MacroExecutionMode.SEQUENTIAL,
+            isRunning = isRunning,
+            tapHoldMs = InputDispatcher.MACRO_TAP_HOLD_MS,
+            onAction = { code, pressed, _, _ ->
+                events.add(code to pressed)
+            }
+        )
+        assertTrue(ran)
+        assertFalse(isRunning.get())
+        assertEquals(
+            listOf(
+                KeyEvent.KEYCODE_1 to true,
+                KeyEvent.KEYCODE_1 to false,
+                KeyEvent.KEYCODE_E to true,
+                KeyEvent.KEYCODE_E to false,
+                KeyEvent.KEYCODE_SPACE to true,
+                KeyEvent.KEYCODE_SPACE to false
+            ),
+            events
+        )
+
+        // Cancellation mid-sequence stops remaining slots and resets running flag
+        var cancelled = false
+        val cancelEvents = mutableListOf<Pair<Int, Boolean>>()
+        val ranCancelled = executeMacroSequence(
+            slots = slots,
+            mode = MacroExecutionMode.SEQUENTIAL,
+            isRunning = isRunning,
+            tapHoldMs = 1L,
+            isForceCancelled = { cancelled },
+            onAction = { code, pressed, _, _ ->
+                cancelEvents.add(code to pressed)
+                if (!pressed) cancelled = true
+            }
+        )
+        assertTrue(ranCancelled)
+        assertFalse(isRunning.get())
+        assertEquals(
+            listOf(
+                KeyEvent.KEYCODE_1 to true,
+                KeyEvent.KEYCODE_1 to false
+            ),
+            cancelEvents
+        )
+    }
+}

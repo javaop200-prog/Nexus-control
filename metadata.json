@@ -1,0 +1,6 @@
+{
+  "name": "Nexus Control",
+  "description": "Customizable floating control overlay, HUD editor, and Shizuku/Accessibility universal keyboard & mouse input injector for Roblox, Minecraft, and Android games.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

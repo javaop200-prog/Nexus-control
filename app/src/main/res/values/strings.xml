@@ -1,0 +1,18 @@
+<resources>
+    <string name="app_name">Nexus Control</string>
+    <string name="accessibility_service_label">Nexus Control Input Bridge</string>
+    <string name="accessibility_service_description">Fallback keyboard and pointer bridge when Shizuku is inactive so your floating HUD controls remain responsive.</string>
+    <string name="overlay_notification_channel_name">Nexus Control Floating Overlay</string>
+    <string name="overlay_notification_channel_desc">Keeps the Nexus Control floating overlay running smoothly over your games.</string>
+    <string name="overlay_notification_title">Nexus Control HUD Active</string>
+    <string name="overlay_notification_body">Tap to open dashboard or use actions to toggle or stop overlay.</string>
+    <string name="action_toggle_edit">Edit Mode</string>
+    <string name="action_stop_overlay">Stop Overlay</string>
+    <string name="select_app_first_toast">Please select an app to launch first.</string>
+    <string name="saved_app_not_installed_toast">%1$s is not installed — please select another app.</string>
+    <string name="overlay_permission_required">Grant "Display over other apps" permission first.</string>
+    <string name="profile_saved_toast">Saved profile</string>
+    <string name="profile_imported_toast">Imported profile JSON</string>
+    <string name="profile_exported_toast">Exported profile JSON</string>
+    <string name="import_failed_toast">Failed to import JSON profile</string>
+</resources>
