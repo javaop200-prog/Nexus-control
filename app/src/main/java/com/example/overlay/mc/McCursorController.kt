@@ -23,7 +23,7 @@ import com.example.util.PermissionGuards
  *   `view.isAttachedToWindow` before updating or removing, and wrapped in `try-catch (Throwable)`.
  * - [McCursorOverlayView] is ALWAYS `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE |
  *   FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS` at the top Z-order.
- * - Screen bounds are resolved via `WindowManager.maximumWindowMetrics.bounds` on API 30+ (with
+ * - Screen bounds are resolved via `WindowManager.currentWindowMetrics.bounds` on API 30+ (with
  *   safe fallback for older APIs) so cursor `(x, y)` stays strictly clamped in both portrait and
  *   landscape orientations.
  * - [McTouchInputSurfaceView] sits strictly below interactive overlay controls and switches to
@@ -99,7 +99,7 @@ class McCursorController(
             engine.setScreenBounds(screenWidthPx, screenHeightPx)
             ensureCursorViewAttachedOnMain(initiallyVisible = isActive)
             try {
-                cursorView?.reposition(engine.cursorX, engine.cursorY)
+                cursorView?.reposition(engine.cursorX, engine.cursorY, immediate = true)
                 if (!isActive) {
                     cursorView?.visibility = View.GONE
                 }
@@ -168,7 +168,7 @@ class McCursorController(
             try {
                 touchSurfaceView?.visibility = View.VISIBLE
                 cursorView?.visibility = View.VISIBLE
-                cursorView?.reposition(engine.cursorX, engine.cursorY)
+                cursorView?.reposition(engine.cursorX, engine.cursorY, immediate = true)
                 cursorView?.invalidate()
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed updating MC cursor view visibility/position on activate", t)
@@ -218,7 +218,7 @@ class McCursorController(
             screenHeightPx = resolvedH
             engine.setScreenBounds(screenWidthPx, screenHeightPx)
             try {
-                cursorView?.reposition(engine.cursorX, engine.cursorY)
+                cursorView?.reposition(engine.cursorX, engine.cursorY, immediate = true)
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed repositioning MC cursor on bounds change", t)
             }
@@ -334,7 +334,7 @@ class McCursorController(
     private fun resolveScreenBoundsPx(fallbackW: Int, fallbackH: Int): Pair<Int, Int> {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val bounds = windowManager.maximumWindowMetrics.bounds
+                val bounds = windowManager.currentWindowMetrics.bounds
                 val w = bounds.width()
                 val h = bounds.height()
                 if (w > 0 && h > 0) {
@@ -358,8 +358,8 @@ class McCursorController(
 
     private fun handleMoveDelta(dx: Float, dy: Float) {
         if (!isActive || isDestroyed) return
-        val maxX = (screenWidthPx - 1).coerceAtLeast(0).toFloat()
-        val maxY = (screenHeightPx - 1).coerceAtLeast(0).toFloat()
+        val maxX = screenWidthPx.coerceAtLeast(1).toFloat()
+        val maxY = screenHeightPx.coerceAtLeast(1).toFloat()
         val safeDx = if (dx.isFinite()) dx else 0f
         val safeDy = if (dy.isFinite()) dy else 0f
         val prevX = engine.cursorX
@@ -371,12 +371,12 @@ class McCursorController(
         engine.syncCursorPosition(nextX, nextY)
         runOnMain {
             try {
-                cursorView?.reposition(nextX, nextY)
+                cursorView?.reposition(engine.cursorX, engine.cursorY, immediate = false)
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed repositioning MC cursor view", t)
             }
         }
-        engine.queueMove(nextX, nextY, actualDx, actualDy)
+        engine.queueMove(engine.cursorX, engine.cursorY, actualDx, actualDy)
     }
 
     private fun handlePassThroughRequest(active: Boolean): Long {
@@ -501,13 +501,10 @@ class McCursorController(
     private fun applySettingsToViewsOnMain() {
         cursorView?.let { cursor ->
             try {
+                // Full-screen MATCH_PARENT overlay stays stationary; only inner arrow resizes (no updateViewLayout IPC).
                 cursor.applySizeDp(cursorSizeDp)
-                val params = cursor.layoutParams as? WindowManager.LayoutParams
-                if (params != null && cursor.isAttachedToWindow) {
-                    windowManager.updateViewLayout(cursor, params)
-                }
             } catch (t: Throwable) {
-                Log.e(TAG, "Failed updating MC cursor overlay size/layout", t)
+                Log.e(TAG, "Failed updating MC cursor overlay size", t)
             }
         }
         touchSurfaceView?.apply {

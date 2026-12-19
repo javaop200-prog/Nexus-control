@@ -138,6 +138,7 @@ class InputDispatcher(
     private val activeMappedTouchButtons = HashMap<Int, Pair<Float, Float>>(4)
     private val mappedTouchDownUptimeMs = HashMap<Int, Long>(4)
     private val pendingMappedTouchReleaseRunnables = HashMap<Int, Runnable>(4)
+    private val pressedMappedMouseButtons = HashSet<Int>(4)
 
     @Volatile
     var isCameraTouchActive: Boolean = false
@@ -837,22 +838,33 @@ class InputDispatcher(
 
                     val injected = if (canUseShizuku) {
                         if (mappedPoint != null) {
-                            val ptrId = pointerIdForMappedMouseButton(button)
-                            val mx = mappedPoint.first
-                            val my = mappedPoint.second
-                            cancelPendingMappedReleaseOnInputThread(button)
-                            val downOk = shizukuBridge.injectVirtualTouchDown(ptrId, mx, my)
-                            if (downOk) {
-                                activeMappedTouchButtons[button] = mappedPoint
-                                mappedTouchDownUptimeMs[button] = SystemClock.uptimeMillis()
-                                activeMouseButtonMask = activeMouseButtonMask or button
+                            if (pressedMappedMouseButtons.contains(button) || activeMappedTouchButtons.containsKey(button)) {
+                                false
+                            } else {
+                                val ptrId = pointerIdForMappedMouseButton(button)
+                                val mx = mappedPoint.first
+                                val my = mappedPoint.second
+                                cancelPendingMappedReleaseOnInputThread(button)
+                                val downOk = shizukuBridge.injectVirtualTouchDown(ptrId, mx, my)
+                                if (downOk) {
+                                    pressedMappedMouseButtons.add(button)
+                                    activeMappedTouchButtons[button] = mappedPoint
+                                    mappedTouchDownUptimeMs[button] = SystemClock.uptimeMillis()
+                                    activeMouseButtonMask = activeMouseButtonMask or button
+                                    try {
+                                        delay(maxOf(holdMs, MouseButtonProtocol.MIN_MAPPED_MOUSE_HOLD_MS))
+                                    } finally {
+                                        pressedMappedMouseButtons.remove(button)
+                                        activeMappedTouchButtons.remove(button)
+                                        mappedTouchDownUptimeMs.remove(button)
+                                        activeMouseButtonMask = activeMouseButtonMask and button.inv()
+                                        shizukuBridge.injectVirtualTouchUp(ptrId, mx, my)
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
                             }
-                            delay(maxOf(holdMs, MouseButtonProtocol.MIN_MAPPED_MOUSE_HOLD_MS))
-                            activeMappedTouchButtons.remove(button)
-                            mappedTouchDownUptimeMs.remove(button)
-                            activeMouseButtonMask = activeMouseButtonMask and button.inv()
-                            val upOk = if (downOk) shizukuBridge.injectVirtualTouchUp(ptrId, mx, my) else false
-                            downOk && upOk
                         } else {
                             activeMouseButtonMask = activeMouseButtonMask or button
                             val downOk = shizukuBridge.injectMouseButton(button, MotionEvent.ACTION_DOWN, targetX, targetY)
@@ -1433,11 +1445,15 @@ class InputDispatcher(
         bypassMinHold: Boolean = false
     ) {
         val mappedPoint = mappedMouseButtonPointResolver?.invoke(codeForMouseButton(button))
-        if (!sandboxOnlyMode && canUseShizuku && (mappedPoint != null || activeMappedTouchButtons.containsKey(button))) {
+        if (!sandboxOnlyMode && canUseShizuku && (mappedPoint != null || activeMappedTouchButtons.containsKey(button) || pressedMappedMouseButtons.contains(button))) {
             val ptrId = pointerIdForMappedMouseButton(button)
-            if (pressed && mappedPoint != null) {
-                val mx = mappedPoint.first
-                val my = mappedPoint.second
+            if (pressed) {
+                // Strict press-state guard: ignore duplicate DOWN while button is already held.
+                if (pressedMappedMouseButtons.contains(button)) {
+                    return
+                }
+                val mx = mappedPoint?.first ?: activeMappedTouchButtons[button]?.first ?: return
+                val my = mappedPoint?.second ?: activeMappedTouchButtons[button]?.second ?: return
                 // Flush any delayed release from a previous quick tap before starting the fresh press.
                 if (pendingMappedTouchReleaseRunnables.containsKey(button)) {
                     cancelPendingMappedReleaseOnInputThread(button)
@@ -1445,7 +1461,8 @@ class InputDispatcher(
                 }
                 val ok = shizukuBridge.injectVirtualTouchDown(ptrId, mx, my)
                 if (ok) {
-                    activeMappedTouchButtons[button] = mappedPoint
+                    pressedMappedMouseButtons.add(button)
+                    activeMappedTouchButtons[button] = Pair(mx, my)
                     mappedTouchDownUptimeMs[button] = SystemClock.uptimeMillis()
                     activeMouseButtonMask = activeMouseButtonMask or button
                 }
@@ -1459,7 +1476,11 @@ class InputDispatcher(
                     )
                 }
                 return
-            } else if (!pressed && activeMappedTouchButtons.containsKey(button)) {
+            } else {
+                // Strict press-state guard: ignore duplicate UP when button is not currently held.
+                if (!pressedMappedMouseButtons.remove(button)) {
+                    return
+                }
                 val downMs = mappedTouchDownUptimeMs[button] ?: 0L
                 val remainingMs = if (bypassMinHold) {
                     0L
@@ -1554,6 +1575,7 @@ class InputDispatcher(
     }
 
     private fun emitMappedTouchUpNowOnInputThread(button: Int, pointerId: Int) {
+        pressedMappedMouseButtons.remove(button)
         val pt = activeMappedTouchButtons.remove(button)
         mappedTouchDownUptimeMs.remove(button)
         activeMouseButtonMask = activeMouseButtonMask and button.inv()
@@ -1564,14 +1586,16 @@ class InputDispatcher(
 
     private fun releaseAllMappedTouchButtonsOnInputThread() {
         val buttons = LinkedHashSet<Int>(
-            activeMappedTouchButtons.size + pendingMappedTouchReleaseRunnables.size
+            activeMappedTouchButtons.size + pendingMappedTouchReleaseRunnables.size + pressedMappedMouseButtons.size
         )
+        buttons.addAll(pressedMappedMouseButtons)
         buttons.addAll(activeMappedTouchButtons.keys)
         buttons.addAll(pendingMappedTouchReleaseRunnables.keys)
         for (btn in buttons) {
             cancelPendingMappedReleaseOnInputThread(btn)
             emitMappedTouchUpNowOnInputThread(btn, pointerIdForMappedMouseButton(btn))
         }
+        pressedMappedMouseButtons.clear()
         mappedTouchDownUptimeMs.clear()
     }
 

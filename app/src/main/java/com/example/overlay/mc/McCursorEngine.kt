@@ -11,6 +11,7 @@ import com.example.input.KeyEventMetadata
 import com.example.input.ShizukuBridge
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.math.hypot
 
 /**
  * Dedicated high-priority input engine for the rebuilt Mode C (MC) authentic virtual mouse cursor.
@@ -56,6 +57,9 @@ class McCursorEngine(
     private var leftTouchActive: Boolean = false
 
     @Volatile
+    private var leftTouchDownUptimeMs: Long = 0L
+
+    @Volatile
     private var frameIntervalMs: Long = 16L
 
     private val moveLock = Any()
@@ -66,6 +70,10 @@ class McCursorEngine(
     private var pendingDy = 0f
     private var moveScheduled = false
     private var lastMoveDispatchMs = 0L
+    private var hasInjectedHoverPos = false
+    private var lastInjectedHoverX = 0f
+    private var lastInjectedHoverY = 0f
+    private var lastHoverInjectMs = 0L
 
     private val pendingClickReleaseRunnables = HashMap<Int, Runnable>()
 
@@ -114,8 +122,15 @@ class McCursorEngine(
             hasPendingMove = true
             if (!moveScheduled) {
                 moveScheduled = true
-                val elapsed = SystemClock.uptimeMillis() - lastMoveDispatchMs
-                delayMs = (frameIntervalMs - elapsed).coerceAtLeast(0L)
+                val isHoverOnly = !leftTouchActive && activeButtonMask == 0
+                val minInterval = if (isHoverOnly) {
+                    maxOf(frameIntervalMs, HOVER_MIN_INTERVAL_MS)
+                } else {
+                    frameIntervalMs
+                }
+                val lastRefMs = if (isHoverOnly) lastHoverInjectMs else lastMoveDispatchMs
+                val elapsed = SystemClock.uptimeMillis() - lastRefMs
+                delayMs = (minInterval - elapsed).coerceAtLeast(0L)
                 shouldSchedule = true
             }
         }
@@ -144,14 +159,21 @@ class McCursorEngine(
             if (released) return@post
 
             pendingClickReleaseRunnables.remove(button)?.let { workerHandler.removeCallbacks(it) }
+            if (button == LEFT_BUTTON && leftTouchActive) {
+                return@post
+            }
             val pressedOk = try {
                 if (button == LEFT_BUTTON) {
+                    pauseHoverBeforeLeftTouch()
                     shizukuBridge.injectVirtualTouchDown(
                         KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID,
                         targetX,
                         targetY
                     ).also { ok ->
-                        if (ok) leftTouchActive = true
+                        if (ok) {
+                            leftTouchActive = true
+                            leftTouchDownUptimeMs = SystemClock.uptimeMillis()
+                        }
                     }
                 } else {
                     shizukuBridge.mcMouseButton(button, pressed = true, x = targetX, y = targetY)
@@ -163,6 +185,7 @@ class McCursorEngine(
             if (!pressedOk) {
                 if (activeButtonMask == 0) {
                     notifyPassThroughAsync(false)
+                    if (button == LEFT_BUTTON) resumeHoverAfterClick(targetX, targetY)
                 }
                 return@post
             }
@@ -171,28 +194,23 @@ class McCursorEngine(
             val releaseRunnable = Runnable {
                 pendingClickReleaseRunnables.remove(button)
                 if (released) return@Runnable
-                try {
-                    if (button == LEFT_BUTTON) {
-                        leftTouchActive = false
-                        shizukuBridge.injectVirtualTouchUp(
-                            KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID,
-                            cursorX,
-                            cursorY
-                        )
-                    } else {
+                if (button == LEFT_BUTTON) {
+                    completeLeftTouchReleaseOnWorker()
+                } else {
+                    try {
                         shizukuBridge.mcMouseButton(button, pressed = false, x = cursorX, y = cursorY)
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "MC clickPulse release failed", t)
                     }
-                } catch (t: Throwable) {
-                    Log.e(TAG, "MC clickPulse release failed", t)
-                }
-                val nextMask = activeButtonMask and button.inv()
-                updateActiveButtonMask(nextMask)
-                if (nextMask == 0) {
-                    notifyPassThroughAsync(false)
+                    val nextMask = activeButtonMask and button.inv()
+                    updateActiveButtonMask(nextMask)
+                    if (nextMask == 0) {
+                        notifyPassThroughAsync(false)
+                    }
                 }
             }
             pendingClickReleaseRunnables[button] = releaseRunnable
-            workerHandler.postDelayed(releaseRunnable, holdMs.coerceIn(40L, 250L))
+            workerHandler.postDelayed(releaseRunnable, holdMs.coerceIn(MIN_LEFT_HOLD_MS, 250L))
         }
     }
 
@@ -205,6 +223,78 @@ class McCursorEngine(
         workerHandler.post {
             if (released) return@post
             flushPendingMoveInline()
+
+            if (button == LEFT_BUTTON) {
+                if (pressed) {
+                    // Flush any delayed release from a quick previous tap before starting a fresh press.
+                    val hadPendingRelease = pendingClickReleaseRunnables.remove(LEFT_BUTTON)?.let {
+                        workerHandler.removeCallbacks(it)
+                        true
+                    } ?: false
+                    if (hadPendingRelease && leftTouchActive) {
+                        releaseLeftTouchIfHeld()
+                    }
+                    if (leftTouchActive) {
+                        return@post
+                    }
+                    if (settleMs > 0L) {
+                        runCatching { Thread.sleep(settleMs) }
+                        if (released) return@post
+                    }
+                    pauseHoverBeforeLeftTouch()
+                    val ok = try {
+                        shizukuBridge.injectVirtualTouchDown(
+                            KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID,
+                            targetX,
+                            targetY
+                        ).also { injected ->
+                            if (injected) {
+                                leftTouchActive = true
+                                leftTouchDownUptimeMs = SystemClock.uptimeMillis()
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "MC LMB touch down failed", t)
+                        false
+                    }
+                    if (ok) {
+                        updateActiveButtonMask(activeButtonMask or LEFT_BUTTON)
+                    } else if (activeButtonMask == 0) {
+                        notifyPassThroughAsync(false)
+                        resumeHoverAfterClick(targetX, targetY)
+                    }
+                } else {
+                    if (!leftTouchActive) {
+                        val nextMask = activeButtonMask and LEFT_BUTTON.inv()
+                        updateActiveButtonMask(nextMask)
+                        if (nextMask == 0) notifyPassThroughAsync(false)
+                        return@post
+                    }
+                    if (pendingClickReleaseRunnables.containsKey(LEFT_BUTTON)) {
+                        return@post
+                    }
+                    val elapsed = SystemClock.uptimeMillis() - leftTouchDownUptimeMs
+                    val remainingMs = if (leftTouchDownUptimeMs > 0L) {
+                        (MIN_LEFT_HOLD_MS - elapsed).coerceAtLeast(0L)
+                    } else {
+                        0L
+                    }
+                    if (remainingMs > 0L) {
+                        val releaseRunnable = Runnable {
+                            pendingClickReleaseRunnables.remove(LEFT_BUTTON)
+                            if (!released) {
+                                completeLeftTouchReleaseOnWorker()
+                            }
+                        }
+                        pendingClickReleaseRunnables[LEFT_BUTTON] = releaseRunnable
+                        workerHandler.postDelayed(releaseRunnable, remainingMs)
+                    } else {
+                        completeLeftTouchReleaseOnWorker()
+                    }
+                }
+                return@post
+            }
+
             pendingClickReleaseRunnables.remove(button)?.let { workerHandler.removeCallbacks(it) }
 
             if (pressed && settleMs > 0L) {
@@ -213,26 +303,7 @@ class McCursorEngine(
             }
 
             val ok = try {
-                if (button == LEFT_BUTTON) {
-                    if (pressed) {
-                        shizukuBridge.injectVirtualTouchDown(
-                            KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID,
-                            targetX,
-                            targetY
-                        ).also { injected ->
-                            if (injected) leftTouchActive = true
-                        }
-                    } else {
-                        leftTouchActive = false
-                        shizukuBridge.injectVirtualTouchUp(
-                            KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID,
-                            targetX,
-                            targetY
-                        )
-                    }
-                } else {
-                    shizukuBridge.mcMouseButton(button, pressed = pressed, x = targetX, y = targetY)
-                }
+                shizukuBridge.mcMouseButton(button, pressed = pressed, x = targetX, y = targetY)
             } catch (t: Throwable) {
                 Log.e(TAG, "MC setButton($button, $pressed) failed", t)
                 false
@@ -284,6 +355,8 @@ class McCursorEngine(
             pendingDx = 0f
             pendingDy = 0f
             moveScheduled = false
+            hasInjectedHoverPos = false
+            lastHoverInjectMs = 0L
         }
         workerHandler.removeCallbacks(flushMoveRunnable)
         workerHandler.post {
@@ -306,6 +379,8 @@ class McCursorEngine(
             pendingDx = 0f
             pendingDy = 0f
             moveScheduled = false
+            hasInjectedHoverPos = false
+            lastHoverInjectMs = 0L
         }
         workerHandler.removeCallbacks(flushMoveRunnable)
         val latch = CountDownLatch(1)
@@ -328,14 +403,62 @@ class McCursorEngine(
         }
     }
 
-    private fun releaseLeftTouchIfHeld() {
+    private fun pauseHoverBeforeLeftTouch() {
+        val shouldExitHover = synchronized(moveLock) {
+            val hadHover = hasInjectedHoverPos
+            hasInjectedHoverPos = false
+            lastHoverInjectMs = 0L
+            hadHover
+        }
+        if (shouldExitHover) {
+            try {
+                // Emits ACTION_HOVER_EXIT so games drop hover state before touch ACTION_DOWN.
+                shizukuBridge.mcMouseReset()
+            } catch (t: Throwable) {
+                Log.e(TAG, "MC hover exit before LMB touch down failed", t)
+            }
+        }
+    }
+
+    private fun completeLeftTouchReleaseOnWorker() {
+        flushPendingMoveInline()
+        val upX = cursorX
+        val upY = cursorY
+        releaseLeftTouchIfHeld(upX, upY)
+        val nextMask = activeButtonMask and LEFT_BUTTON.inv()
+        updateActiveButtonMask(nextMask)
+        if (nextMask == 0) {
+            notifyPassThroughAsync(false)
+            resumeHoverAfterClick(upX, upY)
+        }
+    }
+
+    private fun resumeHoverAfterClick(x: Float, y: Float) {
+        if (released || leftTouchActive || activeButtonMask != 0) return
+        try {
+            val ok = shizukuBridge.mcMouseMove(x, y, 0f, 0f)
+            if (ok) {
+                synchronized(moveLock) {
+                    hasInjectedHoverPos = true
+                    lastInjectedHoverX = x
+                    lastInjectedHoverY = y
+                    lastHoverInjectMs = SystemClock.uptimeMillis()
+                }
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "MC hover resume after LMB release failed", t)
+        }
+    }
+
+    private fun releaseLeftTouchIfHeld(x: Float = cursorX, y: Float = cursorY) {
         if (leftTouchActive) {
             leftTouchActive = false
+            leftTouchDownUptimeMs = 0L
             try {
                 shizukuBridge.injectVirtualTouchUp(
                     KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID,
-                    cursorX,
-                    cursorY
+                    x,
+                    y
                 )
             } catch (t: Throwable) {
                 Log.e(TAG, "MC left touch release failed", t)
@@ -393,8 +516,27 @@ class McCursorEngine(
                     Log.e(TAG, "MC left touch drag move failed", t)
                 }
             } else {
+                val isHoverOnly = activeButtonMask == 0
+                if (isHoverOnly) {
+                    val skipSmallMove = synchronized(moveLock) {
+                        hasInjectedHoverPos &&
+                            hypot(
+                                (x - lastInjectedHoverX).toDouble(),
+                                (y - lastInjectedHoverY).toDouble()
+                            ) < HOVER_MIN_DISTANCE_PX
+                    }
+                    if (skipSmallMove) return
+                }
                 try {
-                    shizukuBridge.mcMouseMove(x, y, dx, dy)
+                    val ok = shizukuBridge.mcMouseMove(x, y, dx, dy)
+                    if (ok && isHoverOnly) {
+                        synchronized(moveLock) {
+                            hasInjectedHoverPos = true
+                            lastInjectedHoverX = x
+                            lastInjectedHoverY = y
+                            lastHoverInjectMs = SystemClock.uptimeMillis()
+                        }
+                    }
                 } catch (t: Throwable) {
                     Log.e(TAG, "MC move failed", t)
                 }
@@ -427,6 +569,9 @@ class McCursorEngine(
 
     companion object {
         private const val TAG = "NexusMC_Engine"
+        private const val HOVER_MIN_INTERVAL_MS = 16L
+        private const val HOVER_MIN_DISTANCE_PX = 1.0
+        private const val MIN_LEFT_HOLD_MS = 40L
         const val LEFT_BUTTON = MotionEvent.BUTTON_PRIMARY
         const val RIGHT_BUTTON = MotionEvent.BUTTON_SECONDARY
         const val MIDDLE_BUTTON = MotionEvent.BUTTON_TERTIARY

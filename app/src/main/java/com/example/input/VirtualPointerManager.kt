@@ -4,7 +4,6 @@ import android.os.SystemClock
 import android.view.Display
 import android.view.InputDevice
 import android.view.InputEvent
-import android.view.KeyCharacterMap
 import android.view.MotionEvent
 import java.lang.reflect.Method
 
@@ -240,6 +239,8 @@ class VirtualPointerTable {
         const val MAPPED_MMB_POINTER_ID = KeyEventMetadata.MAPPED_MMB_POINTER_ID
         const val ACTIVE_TOUCH_PRESSURE = 1.0f
         const val ACTIVE_TOUCH_SIZE = 0.1f
+        const val ACTIVE_TOUCH_MAJOR = 12f
+        const val ACTIVE_TOUCH_MINOR = 12f
         const val MAX_POINTERS = 16
     }
 }
@@ -265,11 +266,38 @@ class VirtualTouchMotionDispatcher(
     private val coordsByCount = Array(VirtualPointerTable.MAX_POINTERS + 1) { count ->
         Array(count) {
             MotionEvent.PointerCoords().apply {
+                pressure = VirtualPointerTable.ACTIVE_TOUCH_PRESSURE
                 size = VirtualPointerTable.ACTIVE_TOUCH_SIZE
-                touchMajor = 14f
-                touchMinor = 14f
+                touchMajor = VirtualPointerTable.ACTIVE_TOUCH_MAJOR
+                touchMinor = VirtualPointerTable.ACTIVE_TOUCH_MINOR
             }
         }
+    }
+
+    @Volatile
+    private var cachedTouchDeviceId: Int = 0
+
+    @Volatile
+    private var cachedTouchDeviceIdAtMs: Long = 0L
+
+    private fun resolveTouchscreenDeviceId(nowMs: Long): Int {
+        val lastAt = cachedTouchDeviceIdAtMs
+        if (lastAt > 0L && (nowMs - lastAt) in 0L until 5_000L) {
+            return cachedTouchDeviceId
+        }
+        val resolved = runCatching {
+            val ids = InputDevice.getDeviceIds() ?: return@runCatching 0
+            for (id in ids) {
+                val dev = InputDevice.getDevice(id) ?: continue
+                if (!dev.isVirtual && (dev.sources and InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN) {
+                    return@runCatching id
+                }
+            }
+            0
+        }.getOrDefault(0)
+        cachedTouchDeviceId = resolved
+        cachedTouchDeviceIdAtMs = nowMs
+        return resolved
     }
 
     fun isActive(pointerId: Int): Boolean = synchronized(lock) {
@@ -343,16 +371,17 @@ class VirtualTouchMotionDispatcher(
         val coords = coordsByCount[count]
         for (i in 0 until count) {
             val snap = plan.pointers[i]
+            props[i].clear()
             props[i].id = snap.pointerId
             props[i].toolType = MotionEvent.TOOL_TYPE_FINGER
             val c = coords[i]
             c.clear()
             c.x = snap.x
             c.y = snap.y
-            c.pressure = if (snap.pressure > 0f) VirtualPointerTable.ACTIVE_TOUCH_PRESSURE else 0f
-            c.size = if (snap.pressure > 0f) VirtualPointerTable.ACTIVE_TOUCH_SIZE else 0f
-            c.touchMajor = if (snap.pressure > 0f) 14f else 0f
-            c.touchMinor = if (snap.pressure > 0f) 14f else 0f
+            c.pressure = VirtualPointerTable.ACTIVE_TOUCH_PRESSURE
+            c.size = VirtualPointerTable.ACTIVE_TOUCH_SIZE
+            c.touchMajor = VirtualPointerTable.ACTIVE_TOUCH_MAJOR
+            c.touchMinor = VirtualPointerTable.ACTIVE_TOUCH_MINOR
         }
 
         val event = MotionEvent.obtain(
@@ -362,14 +391,14 @@ class VirtualTouchMotionDispatcher(
             count,
             props,
             coords,
-            0,
-            0,
+            0, // metaState
+            0, // buttonState
             1f,
             1f,
-            KeyCharacterMap.VIRTUAL_KEYBOARD,
-            0,
+            resolveTouchscreenDeviceId(plan.eventTime),
+            0, // edgeFlags
             InputDevice.SOURCE_TOUCHSCREEN,
-            0
+            0  // flags
         )
         runCatching {
             setDisplayIdMethod?.invoke(event, Display.DEFAULT_DISPLAY)

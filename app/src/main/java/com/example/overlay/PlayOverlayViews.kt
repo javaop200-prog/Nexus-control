@@ -625,10 +625,13 @@ class PlayControlButtonView(
     @Volatile
     var consumeAllRawMouseEvents: Boolean = false
 
+    private var isMouseBackPressed = false
+
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (isPhysicalMouseMotionEvent(event)) {
             val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            return consumeAllRawMouseEvents || handled
+            val hasMouseButton = editHelper == null && isPrimaryOrSecondaryMouseButtonEvent(event)
+            return consumeAllRawMouseEvents || handled || hasMouseButton
         }
         if (consumeAllRawMouseEvents && isMouseSourceMotionEvent(event) && !isInjectedMouseMotionEvent(event)) {
             return true
@@ -639,7 +642,8 @@ class PlayControlButtonView(
     override fun onHoverEvent(event: MotionEvent): Boolean {
         if (isPhysicalMouseMotionEvent(event)) {
             val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            return consumeAllRawMouseEvents || handled
+            val hasMouseButton = editHelper == null && isPrimaryOrSecondaryMouseButtonEvent(event)
+            return consumeAllRawMouseEvents || handled || hasMouseButton
         }
         if (consumeAllRawMouseEvents && isMouseSourceMotionEvent(event) && !isInjectedMouseMotionEvent(event)) {
             return true
@@ -650,16 +654,19 @@ class PlayControlButtonView(
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (isPhysicalMouseMotionEvent(event)) {
             val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            return consumeAllRawMouseEvents || handled
+            val hasMouseButton = editHelper == null && isPrimaryOrSecondaryMouseButtonEvent(event)
+            return consumeAllRawMouseEvents || handled || hasMouseButton
         }
         return false
     }
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
         if (MouseButtonProtocol.isMouseBackKeyEvent(event)) {
-            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0 && !isMouseBackPressed) {
+                isMouseBackPressed = true
                 inputDispatcher.sendControlAction(MouseKeyCodes.MOUSE_RMB, true, "MouseBackKey")
-            } else if (event.action == android.view.KeyEvent.ACTION_UP) {
+            } else if (event.action == android.view.KeyEvent.ACTION_UP && isMouseBackPressed) {
+                isMouseBackPressed = false
                 inputDispatcher.sendControlAction(MouseKeyCodes.MOUSE_RMB, false, "MouseBackKey")
             }
             return true
@@ -668,12 +675,12 @@ class PlayControlButtonView(
     }
 
     private fun handleIsolatedTouchEvent(event: MotionEvent): Boolean {
-        // Never allow injected SOURCE_MOUSE clicks/hovers or Camera Touch-Drag pointer (id=9)
-        // to re-trigger this overlay button or cause recursive input loops.
+        // Never allow injected SOURCE_MOUSE clicks/hovers, Camera Touch-Drag pointer (id=9),
+        // or injected mapped mouse button pointers (id=11..13) to re-trigger this overlay button.
         if (isInjectedMouseMotionEvent(event) || isInjectedCameraTouchEvent(event)) {
             return false
         }
-        if (consumeAllRawMouseEvents && isPhysicalMouseMotionEvent(event)) {
+        if (isPhysicalMouseMotionEvent(event) && (consumeAllRawMouseEvents || editHelper == null)) {
             onPhysicalMouseGenericMotion?.invoke(event)
             return true
         }
@@ -2421,12 +2428,15 @@ class PlayCursorModeToggleView(
     }
 
     var onMouseBackKey: ((pressed: Boolean) -> Unit)? = null
+    private var isMouseBackPressed = false
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
         if (MouseButtonProtocol.isMouseBackKeyEvent(event)) {
-            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0 && !isMouseBackPressed) {
+                isMouseBackPressed = true
                 onMouseBackKey?.invoke(true)
-            } else if (event.action == android.view.KeyEvent.ACTION_UP) {
+            } else if (event.action == android.view.KeyEvent.ACTION_UP && isMouseBackPressed) {
+                isMouseBackPressed = false
                 onMouseBackKey?.invoke(false)
             }
             return true
@@ -2537,10 +2547,27 @@ private fun isPhysicalMouseMotionEvent(event: MotionEvent): Boolean {
     return PhysicalMouseDeltaReader.isPhysicalMouseEvent(event)
 }
 
+private fun isPrimaryOrSecondaryMouseButtonEvent(event: MotionEvent): Boolean {
+    val action = event.actionMasked
+    if (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE) {
+        val btn = event.actionButton
+        if (btn == MotionEvent.BUTTON_PRIMARY || btn == MotionEvent.BUTTON_SECONDARY) return true
+    }
+    val mask = MotionEvent.BUTTON_PRIMARY or MotionEvent.BUTTON_SECONDARY
+    return (event.buttonState and mask) != 0
+}
+
 private fun isInjectedCameraTouchEvent(event: MotionEvent): Boolean {
     val count = event.pointerCount
     for (i in 0 until count) {
-        if (event.getPointerId(i) == KeyEventMetadata.CAMERA_TOUCH_POINTER_ID) return true
+        val id = event.getPointerId(i)
+        if (id == KeyEventMetadata.CAMERA_TOUCH_POINTER_ID ||
+            id == KeyEventMetadata.MAPPED_LMB_POINTER_ID ||
+            id == KeyEventMetadata.MAPPED_RMB_POINTER_ID ||
+            id == KeyEventMetadata.MAPPED_MMB_POINTER_ID
+        ) {
+            return true
+        }
     }
     return false
 }

@@ -1033,12 +1033,25 @@ class FloatingOverlayService :
         return Pair(bounds.anchorX, bounds.anchorY)
     }
 
+    private val rawScreenLocTmp = IntArray(2)
+
+    private fun resolveControlRawScreenRect(win: AttachedControlWindow): RectF {
+        val v = win.view
+        if (v.isAttachedToWindow && v.width > 0 && v.height > 0) {
+            v.getLocationOnScreen(rawScreenLocTmp)
+            val left = rawScreenLocTmp[0].toFloat()
+            val top = rawScreenLocTmp[1].toFloat()
+            return RectF(left, top, left + v.width.toFloat(), top + v.height.toFloat())
+        }
+        return RectF(win.rectPx)
+    }
+
     private fun refreshOcclusionSnapshot() {
         val rects = ArrayList<RectF>(controlWindows.size + 1)
         val mappedPoints = HashMap<Int, Pair<Float, Float>>(3)
         for (i in controlWindows.indices) {
             val win = controlWindows[i]
-            val r = RectF(win.rectPx)
+            val r = resolveControlRawScreenRect(win)
             rects.add(r)
             if (!isEditMode && win.control.type != ControlType.JOYSTICK && !win.control.isMacroEnabled()) {
                 val effectiveCode = resolveEffectiveButtonKeyCode(win.control)
@@ -1322,6 +1335,14 @@ class FloatingOverlayService :
         mcCursorController?.ensureCursorViewOnTop()
     }
 
+    private fun isMappedMouseButtonPassThroughControl(control: OverlayControl): Boolean {
+        if (isEditMode || control.type == ControlType.JOYSTICK || control.type == ControlType.DRAWER || control.isMacroEnabled()) {
+            return false
+        }
+        val effectiveCode = resolveEffectiveButtonKeyCode(control)
+        return effectiveCode == MouseKeyCodes.MOUSE_LMB || effectiveCode == MouseKeyCodes.MOUSE_RMB
+    }
+
     private fun addControlWindow(
         control: OverlayControl,
         view: View,
@@ -1332,6 +1353,11 @@ class FloatingOverlayService :
         parentDrawerId: String? = null
     ) {
         val params = createWrapContentOverlayParams(x = leftPx, y = topPx)
+        if (isMappedMouseButtonPassThroughControl(control)) {
+            params.flags = params.flags or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
         if (safeAddView(view, params)) {
             controlWindows.add(
                 AttachedControlWindow(
@@ -1347,6 +1373,19 @@ class FloatingOverlayService :
                     parentDrawerId = parentDrawerId
                 )
             )
+            if (!isEditMode && control.type != ControlType.JOYSTICK && !control.isMacroEnabled()) {
+                val effectiveCode = resolveEffectiveButtonKeyCode(control)
+                if (effectiveCode == MouseKeyCodes.MOUSE_LMB ||
+                    effectiveCode == MouseKeyCodes.MOUSE_RMB ||
+                    effectiveCode == MouseKeyCodes.MOUSE_MMB
+                ) {
+                    view.post {
+                        if (!isDestroyed && view.isAttachedToWindow) {
+                            refreshOcclusionSnapshot()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2440,7 +2479,9 @@ class FloatingOverlayService :
                     win.view.alpha = CURSOR_OCCLUDED_CONTROL_ALPHA
                 }
             } else if (cursorHoverPassThroughViews.remove(win.view)) {
-                if ((win.params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) {
+                if (!isMappedMouseButtonPassThroughControl(win.control) &&
+                    (win.params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
+                ) {
                     win.params.flags = win.params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
                     safeUpdateViewLayout(win.view, win.params)
                 }
@@ -2459,7 +2500,7 @@ class FloatingOverlayService :
             val win = controlWindows[i]
             val wasTracked = cursorHoverPassThroughViews.contains(win.view)
             val hasFlag = (win.params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
-            if (wasTracked || hasFlag) {
+            if (!isMappedMouseButtonPassThroughControl(win.control) && (wasTracked || hasFlag)) {
                 win.params.flags = win.params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
                 safeUpdateViewLayout(win.view, win.params)
             }
@@ -2549,7 +2590,10 @@ class FloatingOverlayService :
             if (shouldEnableCursorTipPassThrough() && view in cursorHoverPassThroughViews) {
                 continue
             }
-            if ((params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) {
+            val isMappedMousePassThrough = controlWindows.any {
+                it.view === view && isMappedMouseButtonPassThroughControl(it.control)
+            }
+            if (!isMappedMousePassThrough && (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) {
                 params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
                 safeUpdateViewLayout(view, params)
             }

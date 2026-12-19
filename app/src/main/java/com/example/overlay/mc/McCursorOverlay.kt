@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Choreographer
@@ -21,6 +22,7 @@ import com.example.input.MouseButtonProtocol
 import com.example.input.MouseButtonStateTracker
 import com.example.overlay.CameraMotionProcessor
 import com.example.overlay.PhysicalMouseDeltaReader
+import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -35,12 +37,22 @@ import kotlin.math.roundToInt
  */
 class McCursorOverlayView(context: Context) : FrameLayout(context) {
     private val density = context.resources.displayMetrics.density
+    private val choreographer = Choreographer.getInstance()
     private val arrowView = ArrowGraphicView(context)
     private var cursorSizeDp: Float = 26f
     private var boxSizePx: Int = 64
 
     private var hotspotX: Float = 0f
     private var hotspotY: Float = 0f
+    private var pendingTipX: Float = 0f
+    private var pendingTipY: Float = 0f
+    private var vsyncUpdateScheduled: Boolean = false
+
+    private val vsyncFrameCallback = Choreographer.FrameCallback {
+        vsyncUpdateScheduled = false
+        arrowView.translationX = pendingTipX
+        arrowView.translationY = pendingTipY
+    }
 
     init {
         clipChildren = false
@@ -49,15 +61,18 @@ class McCursorOverlayView(context: Context) : FrameLayout(context) {
         isFocusable = false
         isFocusableInTouchMode = false
         setBackgroundColor(Color.TRANSPARENT)
+        arrowView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         addView(arrowView, LayoutParams(boxSizePx, boxSizePx, Gravity.TOP or Gravity.START))
         applySizeDp(cursorSizeDp)
     }
 
     fun applySizeDp(sizeDp: Float) {
         cursorSizeDp = sizeDp.coerceIn(14f, 52f)
-        // Double-sized square canvas centered on the arrow tip so the tip sits pixel-exact at (0.5, 0.5).
-        boxSizePx = (cursorSizeDp * 2f * density).roundToInt().coerceAtLeast(32)
-        arrowView.setSizePx(cursorSizeDp * density)
+        val arrowPx = cursorSizeDp * density
+        val strokePad = ceil((arrowPx * 0.068f).coerceIn(1.5f, 3.2f)).toInt() + 2
+        // Tight bounds anchored at the sharp top-left tip (0, 0) with padding on bottom/right only.
+        boxSizePx = (arrowPx + strokePad).roundToInt().coerceAtLeast(24)
+        arrowView.setSizePx(arrowPx)
         val childParams = (arrowView.layoutParams as? LayoutParams)
             ?: LayoutParams(boxSizePx, boxSizePx, Gravity.TOP or Gravity.START)
         if (childParams.width != boxSizePx || childParams.height != boxSizePx) {
@@ -65,21 +80,49 @@ class McCursorOverlayView(context: Context) : FrameLayout(context) {
             childParams.height = boxSizePx
             arrowView.layoutParams = childParams
         }
-        reposition(hotspotX, hotspotY)
+        reposition(hotspotX, hotspotY, immediate = true)
     }
 
     fun setActiveButtons(mask: Int) {
         arrowView.setActiveButtons(mask)
     }
 
-    fun reposition(tipX: Float, tipY: Float) {
+    fun reposition(tipX: Float, tipY: Float, immediate: Boolean = false) {
         val safeX = if (tipX.isFinite()) tipX else hotspotX
         val safeY = if (tipY.isFinite()) tipY else hotspotY
         hotspotX = safeX
         hotspotY = safeY
-        val half = boxSizePx * 0.5f
-        arrowView.translationX = safeX - half
-        arrowView.translationY = safeY - half
+        pendingTipX = safeX
+        pendingTipY = safeY
+        if (immediate || !isAttachedToWindow || visibility != View.VISIBLE) {
+            cancelPendingFrame()
+            arrowView.translationX = safeX
+            arrowView.translationY = safeY
+            return
+        }
+        if (!vsyncUpdateScheduled) {
+            vsyncUpdateScheduled = true
+            choreographer.postFrameCallback(vsyncFrameCallback)
+        }
+    }
+
+    private fun cancelPendingFrame() {
+        if (vsyncUpdateScheduled) {
+            vsyncUpdateScheduled = false
+            choreographer.removeFrameCallback(vsyncFrameCallback)
+        }
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != View.VISIBLE) {
+            cancelPendingFrame()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelPendingFrame()
+        super.onDetachedFromWindow()
     }
 
     fun currentBoxSizePx(): Int = boxSizePx
@@ -93,14 +136,20 @@ class McCursorOverlayView(context: Context) : FrameLayout(context) {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
                 x = 0
                 y = 0
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
                 title = "NexusMC_Cursor"
             }
         }
@@ -163,8 +212,10 @@ class McCursorOverlayView(context: Context) : FrameLayout(context) {
         }
 
         private fun rebuildPath() {
-            val tipX = width * 0.5f
-            val tipY = height * 0.5f
+            // Anchor the sharp outer top-left tip directly at (0, 0) while keeping stroke unclipped.
+            val inset = strokePaint.strokeWidth * 0.5f
+            val tipX = inset
+            val tipY = inset
             val s = arrowSizePx
             arrowPath.reset()
             arrowPath.moveTo(tipX, tipY)
@@ -179,7 +230,8 @@ class McCursorOverlayView(context: Context) : FrameLayout(context) {
 
         override fun onDraw(canvas: Canvas) {
             if (activeButtonMask != 0) {
-                canvas.drawCircle(width * 0.5f, height * 0.5f, arrowSizePx * 0.24f, ringPaint)
+                val inset = strokePaint.strokeWidth * 0.5f
+                canvas.drawCircle(inset, inset, arrowSizePx * 0.22f, ringPaint)
             }
             canvas.drawPath(arrowPath, fillPaint)
             canvas.drawPath(arrowPath, strokePaint)
