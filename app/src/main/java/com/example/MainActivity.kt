@@ -25,6 +25,7 @@ import com.example.ui.dashboard.DashboardScreen
 import com.example.ui.dashboard.DashboardViewModel
 import com.example.ui.theme.NexusControlTheme
 import com.example.util.DisplayRefreshOptimizer
+import com.example.util.PermissionGuards
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -215,7 +216,7 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        if (!Settings.canDrawOverlays(this)) {
+        if (!PermissionGuards.safeCanDrawOverlays(this)) {
             showSnackbar(getString(R.string.overlay_permission_required))
             openOverlayPermissionSettings()
             return
@@ -223,7 +224,10 @@ class MainActivity : ComponentActivity() {
 
         val resolvedLabel = lastName ?: lastPkg
         viewModel.saveLastLaunchedApp(this, lastPkg, resolvedLabel)
-        FloatingOverlayService.start(this, editMode = false)
+        if (!FloatingOverlayService.start(this, editMode = false)) {
+            showSnackbar(FloatingOverlayService.lastWarning.value ?: "Unable to start floating overlay")
+            return
+        }
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         runCatching { startActivity(launchIntent) }
             .onFailure { showSnackbar("Unable to launch $resolvedLabel") }
@@ -234,14 +238,17 @@ class MainActivity : ComponentActivity() {
         appLabel: String
     ) {
         viewModel.saveLastLaunchedApp(this, packageName, appLabel)
-        if (!Settings.canDrawOverlays(this)) {
+        if (!PermissionGuards.safeCanDrawOverlays(this)) {
             showSnackbar(getString(R.string.overlay_permission_required))
             openOverlayPermissionSettings()
             return
         }
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
         if (launchIntent != null) {
-            FloatingOverlayService.start(this, editMode = false)
+            if (!FloatingOverlayService.start(this, editMode = false)) {
+                showSnackbar(FloatingOverlayService.lastWarning.value ?: "Unable to start floating overlay")
+                return
+            }
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             runCatching { startActivity(launchIntent) }
                 .onFailure { showSnackbar("Unable to launch $appLabel") }

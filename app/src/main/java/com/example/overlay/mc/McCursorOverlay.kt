@@ -11,29 +11,33 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Choreographer
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
+import com.example.input.MouseButtonProtocol
+import com.example.input.MouseButtonStateTracker
 import com.example.overlay.CameraMotionProcessor
 import com.example.overlay.PhysicalMouseDeltaReader
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * Lightweight, GPU-accelerated overlay that renders the Mode C (MC) mouse arrow cursor.
+ * Lightweight overlay that renders the Mode C (MC) white-with-black-outline mouse arrow cursor.
  *
- * ALWAYS mounted with
+ * Uses a full-screen transparent `MATCH_PARENT` window with
  * `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS` so it
- * never intercepts touches or steals focus. Repositioning updates `translationX` / `translationY`
- * strictly on RenderThread — zero `WindowManager.updateViewLayout()` IPC per frame.
+ * never intercepts touches, never steals focus, and NEVER clips the arrow when moved away from
+ * the top-left corner. Only the small inner [arrowView] translates on RenderThread — zero
+ * `WindowManager.updateViewLayout()` IPC per frame.
  */
 class McCursorOverlayView(context: Context) : FrameLayout(context) {
     private val density = context.resources.displayMetrics.density
     private val arrowView = ArrowGraphicView(context)
     private var cursorSizeDp: Float = 26f
-    private var boxSizePx: Int = 1
+    private var boxSizePx: Int = 64
 
     private var hotspotX: Float = 0f
     private var hotspotY: Float = 0f
@@ -43,8 +47,9 @@ class McCursorOverlayView(context: Context) : FrameLayout(context) {
         clipToPadding = false
         isClickable = false
         isFocusable = false
-        setLayerType(LAYER_TYPE_HARDWARE, null)
-        addView(arrowView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        isFocusableInTouchMode = false
+        setBackgroundColor(Color.TRANSPARENT)
+        addView(arrowView, LayoutParams(boxSizePx, boxSizePx, Gravity.TOP or Gravity.START))
         applySizeDp(cursorSizeDp)
     }
 
@@ -53,9 +58,12 @@ class McCursorOverlayView(context: Context) : FrameLayout(context) {
         // Double-sized square canvas centered on the arrow tip so the tip sits pixel-exact at (0.5, 0.5).
         boxSizePx = (cursorSizeDp * 2f * density).roundToInt().coerceAtLeast(32)
         arrowView.setSizePx(cursorSizeDp * density)
-        layoutParams = (layoutParams as? WindowManager.LayoutParams)?.apply {
-            width = boxSizePx
-            height = boxSizePx
+        val childParams = (arrowView.layoutParams as? LayoutParams)
+            ?: LayoutParams(boxSizePx, boxSizePx, Gravity.TOP or Gravity.START)
+        if (childParams.width != boxSizePx || childParams.height != boxSizePx) {
+            childParams.width = boxSizePx
+            childParams.height = boxSizePx
+            arrowView.layoutParams = childParams
         }
         reposition(hotspotX, hotspotY)
     }
@@ -70,17 +78,17 @@ class McCursorOverlayView(context: Context) : FrameLayout(context) {
         hotspotX = safeX
         hotspotY = safeY
         val half = boxSizePx * 0.5f
-        translationX = safeX - half
-        translationY = safeY - half
+        arrowView.translationX = safeX - half
+        arrowView.translationY = safeY - half
     }
 
     fun currentBoxSizePx(): Int = boxSizePx
 
     companion object {
-        fun buildWindowParams(boxSizePx: Int): WindowManager.LayoutParams {
+        fun buildWindowParams(@Suppress("UNUSED_PARAMETER") boxSizePx: Int = 0): WindowManager.LayoutParams {
             return WindowManager.LayoutParams(
-                boxSizePx,
-                boxSizePx,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -212,6 +220,7 @@ class McTouchInputSurfaceView(
     private val touchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.toFloat().coerceAtLeast(10f * density)
     private val motionProcessor = CameraMotionProcessor(density)
     private val physicalMouseReader = PhysicalMouseDeltaReader()
+    private val mouseButtonTracker = MouseButtonStateTracker()
     private val gestureClassifier = McGestureClassifier()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val choreographer = Choreographer.getInstance()
@@ -282,10 +291,46 @@ class McTouchInputSurfaceView(
             leftDragHoldActive = false
             onHoldButton(McCursorEngine.LEFT_BUTTON, false)
         }
+        mouseButtonTracker.releaseAll { btn, pressed ->
+            onHoldButton(btn, pressed)
+        }
         activePointerId = MotionEvent.INVALID_POINTER_ID
         motionProcessor.reset()
         physicalMouseReader.reset()
         gestureClassifier.reset()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (MouseButtonProtocol.isMouseBackKeyEvent(event)) {
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) {
+                    mouseButtonTracker.setButton(McCursorEngine.RIGHT_BUTTON, true) { btn, pressed ->
+                        onHoldButton(btn, pressed)
+                    }
+                }
+                KeyEvent.ACTION_UP -> {
+                    mouseButtonTracker.setButton(McCursorEngine.RIGHT_BUTTON, false) { btn, pressed ->
+                        onHoldButton(btn, pressed)
+                    }
+                }
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (PhysicalMouseDeltaReader.isPhysicalMouseEvent(event)) {
+            return handlePhysicalMouseMotion(event)
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
+    override fun onCapturedPointerEvent(event: MotionEvent): Boolean {
+        if (PhysicalMouseDeltaReader.isPhysicalMouseEvent(event)) {
+            return handlePhysicalMouseMotion(event)
+        }
+        return super.onCapturedPointerEvent(event)
     }
 
     fun handlePhysicalMouseMotion(event: MotionEvent): Boolean {
@@ -298,23 +343,45 @@ class McTouchInputSurfaceView(
                     return true
                 }
             }
-            MotionEvent.ACTION_BUTTON_PRESS -> {
-                val btn = mapMouseButton(event.actionButton)
-                if (btn != 0) {
-                    onHoldButton(btn, true)
-                    return true
+            MotionEvent.ACTION_CANCEL -> {
+                mouseButtonTracker.releaseAll { btn, pressed ->
+                    onHoldButton(btn, pressed)
                 }
+                physicalMouseReader.reset()
+                return true
+            }
+            MotionEvent.ACTION_BUTTON_PRESS -> {
+                val trackerChanged = mouseButtonTracker.update(event.buttonState) { btn, pressed ->
+                    onHoldButton(btn, pressed)
+                }
+                val btn = mapMouseButton(event.actionButton)
+                if (!trackerChanged && btn != 0) {
+                    mouseButtonTracker.setButton(btn, true) { mask, pressed ->
+                        onHoldButton(mask, pressed)
+                    }
+                }
+                return true
             }
             MotionEvent.ACTION_BUTTON_RELEASE -> {
-                val btn = mapMouseButton(event.actionButton)
-                if (btn != 0) {
-                    onHoldButton(btn, false)
-                    return true
+                val trackerChanged = mouseButtonTracker.update(event.buttonState) { btn, pressed ->
+                    onHoldButton(btn, pressed)
                 }
+                val btn = mapMouseButton(event.actionButton)
+                if (!trackerChanged && btn != 0) {
+                    mouseButtonTracker.setButton(btn, false) { mask, pressed ->
+                        onHoldButton(mask, pressed)
+                    }
+                }
+                return true
             }
+            MotionEvent.ACTION_DOWN,
+            MotionEvent.ACTION_UP,
             MotionEvent.ACTION_HOVER_ENTER,
             MotionEvent.ACTION_HOVER_MOVE,
             MotionEvent.ACTION_MOVE -> {
+                mouseButtonTracker.update(event.buttonState) { btn, pressed ->
+                    onHoldButton(btn, pressed)
+                }
                 val moved = physicalMouseReader.feedEvent(
                     event = event,
                     processor = motionProcessor,
@@ -329,6 +396,9 @@ class McTouchInputSurfaceView(
                 return true
             }
             MotionEvent.ACTION_HOVER_EXIT -> {
+                mouseButtonTracker.update(event.buttonState) { btn, pressed ->
+                    onHoldButton(btn, pressed)
+                }
                 physicalMouseReader.reset()
                 return true
             }

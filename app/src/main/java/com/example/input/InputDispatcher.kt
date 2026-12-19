@@ -135,6 +135,9 @@ class InputDispatcher(
     private val heldKeyboardKeys = HashSet<Int>(16)
     private val heldKeyDownUptimeMs = HashMap<Int, Long>(16)
     private val pendingKeyReleaseRunnables = HashMap<Int, Runnable>(16)
+    private val activeMappedTouchButtons = HashMap<Int, Pair<Float, Float>>(4)
+    private val mappedTouchDownUptimeMs = HashMap<Int, Long>(4)
+    private val pendingMappedTouchReleaseRunnables = HashMap<Int, Runnable>(4)
 
     @Volatile
     var isCameraTouchActive: Boolean = false
@@ -324,6 +327,15 @@ class InputDispatcher(
      */
     @Volatile
     var unobstructedPointResolver: ((Float, Float) -> Pair<Float, Float>)? = null
+
+    /**
+     * Optional resolver registered by FloatingOverlayService returning the exact screen center
+     * `(centerX, centerY)` of a mapped overlay control for `MOUSE_LMB`, `MOUSE_RMB`, or `MOUSE_MMB`.
+     * When non-null in M-A / keymapping mode, LMB/RMB inject multi-touch `SOURCE_TOUCHSCREEN`
+     * events at those exact button coordinates with a minimum 40ms hold for reliable Roblox clicks.
+     */
+    @Volatile
+    var mappedMouseButtonPointResolver: ((code: Int) -> Pair<Float, Float>?)? = null
 
     /**
      * Optional callback registered by FloatingOverlayService / Sandbox so any button mapped
@@ -821,24 +833,46 @@ class InputDispatcher(
                     val targetX = resolvedPoint?.first ?: cursorScreenX
                     val targetY = resolvedPoint?.second ?: cursorScreenY
                     val holdMs = resolveClickPulseHoldMs(button, isUnlimited)
+                    val mappedPoint = mappedMouseButtonPointResolver?.invoke(codeForMouseButton(button))
 
                     val injected = if (canUseShizuku) {
-                        activeMouseButtonMask = activeMouseButtonMask or button
-                        val downOk = shizukuBridge.injectMouseButton(button, MotionEvent.ACTION_DOWN, targetX, targetY)
-                        if (!isUnlimited) {
-                            delay(maxOf(holdMs, MIN_CLICK_PULSE_HOLD_MS))
+                        if (mappedPoint != null) {
+                            val ptrId = pointerIdForMappedMouseButton(button)
+                            val mx = mappedPoint.first
+                            val my = mappedPoint.second
+                            cancelPendingMappedReleaseOnInputThread(button)
+                            val downOk = shizukuBridge.injectVirtualTouchDown(ptrId, mx, my)
+                            if (downOk) {
+                                activeMappedTouchButtons[button] = mappedPoint
+                                mappedTouchDownUptimeMs[button] = SystemClock.uptimeMillis()
+                                activeMouseButtonMask = activeMouseButtonMask or button
+                            }
+                            delay(maxOf(holdMs, MouseButtonProtocol.MIN_MAPPED_MOUSE_HOLD_MS))
+                            activeMappedTouchButtons.remove(button)
+                            mappedTouchDownUptimeMs.remove(button)
+                            activeMouseButtonMask = activeMouseButtonMask and button.inv()
+                            val upOk = if (downOk) shizukuBridge.injectVirtualTouchUp(ptrId, mx, my) else false
+                            downOk && upOk
+                        } else {
+                            activeMouseButtonMask = activeMouseButtonMask or button
+                            val downOk = shizukuBridge.injectMouseButton(button, MotionEvent.ACTION_DOWN, targetX, targetY)
+                            if (!isUnlimited) {
+                                delay(maxOf(holdMs, MIN_CLICK_PULSE_HOLD_MS))
+                            }
+                            activeMouseButtonMask = activeMouseButtonMask and button.inv()
+                            val upResolved = unobstructedPointResolver?.invoke(cursorScreenX, cursorScreenY)
+                            val upX = upResolved?.first ?: cursorScreenX
+                            val upY = upResolved?.second ?: cursorScreenY
+                            val upOk = shizukuBridge.injectMouseButton(button, MotionEvent.ACTION_UP, upX, upY)
+                            downOk && upOk
                         }
-                        activeMouseButtonMask = activeMouseButtonMask and button.inv()
-                        val upResolved = unobstructedPointResolver?.invoke(cursorScreenX, cursorScreenY)
-                        val upX = upResolved?.first ?: cursorScreenX
-                        val upY = upResolved?.second ?: cursorScreenY
-                        val upOk = shizukuBridge.injectMouseButton(button, MotionEvent.ACTION_UP, upX, upY)
-                        downOk && upOk
                     } else {
                         false
                     }
                     if (!injected && !canUseShizuku && shouldUseAccessibilityFallback()) {
-                        ControlAccessibilityService.instance?.dispatchTapAt(targetX, targetY, durationMs = holdMs)
+                        val a11yX = mappedPoint?.first ?: targetX
+                        val a11yY = mappedPoint?.second ?: targetY
+                        ControlAccessibilityService.instance?.dispatchTapAt(a11yX, a11yY, durationMs = holdMs)
                         delay(holdMs + 10L)
                     }
                 } finally {
@@ -1057,6 +1091,7 @@ class InputDispatcher(
                 run.isRunning.set(false)
             }
             releaseAllHeldKeyboardKeysOnInputThread()
+            releaseAllMappedTouchButtonsOnInputThread()
             activeMouseButtonMask = 0
             suppressedMouseDownMask = 0
             isCameraTouchActive = false
@@ -1397,6 +1432,70 @@ class InputDispatcher(
         a11yTapDurationMs: Long = A11Y_DEFAULT_TAP_DURATION_MS,
         bypassMinHold: Boolean = false
     ) {
+        val mappedPoint = mappedMouseButtonPointResolver?.invoke(codeForMouseButton(button))
+        if (!sandboxOnlyMode && canUseShizuku && (mappedPoint != null || activeMappedTouchButtons.containsKey(button))) {
+            val ptrId = pointerIdForMappedMouseButton(button)
+            if (pressed && mappedPoint != null) {
+                val mx = mappedPoint.first
+                val my = mappedPoint.second
+                // Flush any delayed release from a previous quick tap before starting the fresh press.
+                if (pendingMappedTouchReleaseRunnables.containsKey(button)) {
+                    cancelPendingMappedReleaseOnInputThread(button)
+                    emitMappedTouchUpNowOnInputThread(button, ptrId)
+                }
+                val ok = shizukuBridge.injectVirtualTouchDown(ptrId, mx, my)
+                if (ok) {
+                    activeMappedTouchButtons[button] = mappedPoint
+                    mappedTouchDownUptimeMs[button] = SystemClock.uptimeMillis()
+                    activeMouseButtonMask = activeMouseButtonMask or button
+                }
+                if (loggingEnabled) {
+                    recordEvent(
+                        actionLabel = "MAPPED_DOWN",
+                        keyLabel = label,
+                        detail = "(${mx.toInt()},${my.toInt()}) ptr=$ptrId${if (sourceTag.isNotEmpty()) " [$sourceTag]" else ""}",
+                        backendTag = backend,
+                        isDown = true
+                    )
+                }
+                return
+            } else if (!pressed && activeMappedTouchButtons.containsKey(button)) {
+                val downMs = mappedTouchDownUptimeMs[button] ?: 0L
+                val remainingMs = if (bypassMinHold) {
+                    0L
+                } else {
+                    MouseButtonProtocol.computeRemainingHoldDelayMs(
+                        downUptimeMs = downMs,
+                        nowUptimeMs = SystemClock.uptimeMillis(),
+                        minHoldMs = MouseButtonProtocol.MIN_MAPPED_MOUSE_HOLD_MS
+                    )
+                }
+                if (remainingMs > 0L) {
+                    cancelPendingMappedReleaseOnInputThread(button)
+                    val releaseTask = Runnable {
+                        pendingMappedTouchReleaseRunnables.remove(button)
+                        emitMappedTouchUpNowOnInputThread(button, ptrId)
+                    }
+                    pendingMappedTouchReleaseRunnables[button] = releaseTask
+                    inputHandler.postDelayed(releaseTask, remainingMs)
+                } else {
+                    cancelPendingMappedReleaseOnInputThread(button)
+                    emitMappedTouchUpNowOnInputThread(button, ptrId)
+                }
+                if (loggingEnabled) {
+                    val pt = activeMappedTouchButtons[button] ?: mappedPoint
+                    recordEvent(
+                        actionLabel = "MAPPED_UP",
+                        keyLabel = label,
+                        detail = "(${(pt?.first ?: 0f).toInt()},${(pt?.second ?: 0f).toInt()}) ptr=$ptrId${if (sourceTag.isNotEmpty()) " [$sourceTag]" else ""}",
+                        backendTag = backend,
+                        isDown = false
+                    )
+                }
+                return
+            }
+        }
+
         val resolvedPoint = unobstructedPointResolver?.invoke(cursorScreenX, cursorScreenY)
         val targetX = resolvedPoint?.first ?: cursorScreenX
         val targetY = resolvedPoint?.second ?: cursorScreenY
@@ -1410,7 +1509,9 @@ class InputDispatcher(
                     false
                 }
                 if (!injected && !canUseShizuku && canUseA11y) {
-                    ControlAccessibilityService.instance?.dispatchTapAt(targetX, targetY, durationMs = a11yTapDurationMs)
+                    val a11yX = mappedPoint?.first ?: targetX
+                    val a11yY = mappedPoint?.second ?: targetY
+                    ControlAccessibilityService.instance?.dispatchTapAt(a11yX, a11yY, durationMs = a11yTapDurationMs)
                 }
             }
         } else {
@@ -1432,6 +1533,46 @@ class InputDispatcher(
                 isDown = pressed
             )
         }
+    }
+
+    private fun codeForMouseButton(button: Int): Int = when (button) {
+        MotionEvent.BUTTON_PRIMARY -> MouseKeyCodes.MOUSE_LMB
+        MotionEvent.BUTTON_SECONDARY -> MouseKeyCodes.MOUSE_RMB
+        else -> MouseKeyCodes.MOUSE_MMB
+    }
+
+    private fun pointerIdForMappedMouseButton(button: Int): Int = when (button) {
+        MotionEvent.BUTTON_PRIMARY -> KeyEventMetadata.MAPPED_LMB_POINTER_ID
+        MotionEvent.BUTTON_SECONDARY -> KeyEventMetadata.MAPPED_RMB_POINTER_ID
+        else -> KeyEventMetadata.MAPPED_MMB_POINTER_ID
+    }
+
+    private fun cancelPendingMappedReleaseOnInputThread(button: Int) {
+        pendingMappedTouchReleaseRunnables.remove(button)?.let {
+            inputHandler.removeCallbacks(it)
+        }
+    }
+
+    private fun emitMappedTouchUpNowOnInputThread(button: Int, pointerId: Int) {
+        val pt = activeMappedTouchButtons.remove(button)
+        mappedTouchDownUptimeMs.remove(button)
+        activeMouseButtonMask = activeMouseButtonMask and button.inv()
+        if (pt != null) {
+            shizukuBridge.injectVirtualTouchUp(pointerId, pt.first, pt.second)
+        }
+    }
+
+    private fun releaseAllMappedTouchButtonsOnInputThread() {
+        val buttons = LinkedHashSet<Int>(
+            activeMappedTouchButtons.size + pendingMappedTouchReleaseRunnables.size
+        )
+        buttons.addAll(activeMappedTouchButtons.keys)
+        buttons.addAll(pendingMappedTouchReleaseRunnables.keys)
+        for (btn in buttons) {
+            cancelPendingMappedReleaseOnInputThread(btn)
+            emitMappedTouchUpNowOnInputThread(btn, pointerIdForMappedMouseButton(btn))
+        }
+        mappedTouchDownUptimeMs.clear()
     }
 
     private fun dispatchMouseScroll(vScroll: Float, label: String, sourceTag: String = "") {

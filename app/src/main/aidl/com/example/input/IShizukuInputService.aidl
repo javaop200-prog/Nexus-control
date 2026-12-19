@@ -18,6 +18,10 @@ interface IShizukuInputService {
     );
     boolean injectMouseScroll(float x, float y, float vScroll);
     boolean injectTouchEvent(int action, float x, float y);
+    boolean injectVirtualTouchDown(int pointerId, float x, float y);
+    boolean injectVirtualTouchMove(int pointerId, float x, float y);
+    boolean injectVirtualTouchUp(int pointerId, float x, float y);
+    void releaseAllVirtualTouches();
     boolean mcMouseMove(float x, float y, float dx, float dy);
     boolean mcMouseButton(int button, boolean pressed, float x, float y);
     boolean mcMouseScroll(float x, float y, float vScroll);

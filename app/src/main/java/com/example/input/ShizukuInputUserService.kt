@@ -870,6 +870,49 @@ class ShizukuInputUserService(
         }
     }
 
+    override fun injectVirtualTouchDown(pointerId: Int, x: Float, y: Float): Boolean {
+        return try {
+            virtualTouchDispatcher.down(pointerId, x, y, SystemClock.uptimeMillis()) {
+                injectEventWithRetry(it)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "injectVirtualTouchDown failed (pointerId=$pointerId)", t)
+            false
+        }
+    }
+
+    override fun injectVirtualTouchMove(pointerId: Int, x: Float, y: Float): Boolean {
+        return try {
+            virtualTouchDispatcher.move(pointerId, x, y, SystemClock.uptimeMillis()) {
+                injectEventWithRetry(it)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "injectVirtualTouchMove failed (pointerId=$pointerId)", t)
+            false
+        }
+    }
+
+    override fun injectVirtualTouchUp(pointerId: Int, x: Float, y: Float): Boolean {
+        return try {
+            virtualTouchDispatcher.up(pointerId, x, y, SystemClock.uptimeMillis()) {
+                injectEventWithRetry(it)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "injectVirtualTouchUp failed (pointerId=$pointerId)", t)
+            false
+        }
+    }
+
+    override fun releaseAllVirtualTouches() {
+        try {
+            virtualTouchDispatcher.releaseAllPointers(SystemClock.uptimeMillis()) {
+                injectEventWithRetry(it)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "releaseAllVirtualTouches failed", t)
+        }
+    }
+
     override fun setVirtualKeyboardEnabled(enabled: Boolean): Boolean {
         if (!enabled) {
             keyEventFactory.clear()

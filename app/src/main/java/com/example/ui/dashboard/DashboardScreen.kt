@@ -56,6 +56,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.RocketLaunch
@@ -340,6 +341,60 @@ fun DashboardScreen(
                                 ) {
                                     when (tab) {
                                         DashboardTab.OVERVIEW -> {
+                                            val runtimeWarning = uiState.overlayWarning
+                                                ?: if (!uiState.permissions.overlayGranted) {
+                                                    "Overlay permission is disabled — grant 'Display over other apps' before launching."
+                                                } else if (uiState.permissions.accessibilityEnabledInSettings && !uiState.accessibilityConnected) {
+                                                    "Accessibility Service disconnected after update — open settings and toggle it off/on."
+                                                } else {
+                                                    null
+                                                }
+                                            if (runtimeWarning != null) {
+                                                Surface(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable {
+                                                            if (!uiState.permissions.overlayGranted) {
+                                                                onRequestOverlayPermission()
+                                                            } else if (uiState.permissions.accessibilityEnabledInSettings && !uiState.accessibilityConnected) {
+                                                                onOpenAccessibilitySettings()
+                                                            } else {
+                                                                selectedTab = DashboardTab.CONTROLS
+                                                            }
+                                                        }
+                                                        .testTag("runtime_permission_warning_banner"),
+                                                    shape = DashBarShape16,
+                                                    color = MonoSurfaceElevated,
+                                                    border = BorderStroke(1.dp, MonoBorder)
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Filled.Warning,
+                                                            contentDescription = "Permission or service warning",
+                                                            tint = MonoWhite,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                        Text(
+                                                            text = runtimeWarning,
+                                                            color = MonoOffWhite,
+                                                            fontSize = 12.sp,
+                                                            lineHeight = 16.sp,
+                                                            modifier = Modifier.weight(1f)
+                                                        )
+                                                        Text(
+                                                            text = "FIX",
+                                                            fontFamily = JetBrainsMonoFamily,
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = MonoWhite
+                                                        )
+                                                    }
+                                                }
+                                            }
                                             // Responsive Feature Grid: 2x2 on phones/medium, 4-column row on tablets/expanded
                                             AdaptiveFeatureGrid(
                                                 columns = if (isExpandedWidth) 4 else 2,

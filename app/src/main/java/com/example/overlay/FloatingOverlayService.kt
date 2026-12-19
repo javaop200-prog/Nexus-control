@@ -129,6 +129,7 @@ import com.example.ui.theme.springPressScale
 import com.example.overlay.mc.McCursorController
 import com.example.util.DisplayRefreshOptimizer
 import com.example.util.ExpressionEvaluator
+import com.example.util.PermissionGuards
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -208,6 +209,10 @@ class FloatingOverlayService :
     // reads from InputDispatcher (prevents ConcurrentModificationException during macro/mouse clicks)
     @Volatile
     private var occlusionRectsSnapshot: List<RectF> = emptyList()
+
+    // Lock-free snapshot of mapped MOUSE_LMB / MOUSE_RMB / MOUSE_MMB control screen centers
+    @Volatile
+    private var mappedMousePointsSnapshot: Map<Int, Pair<Float, Float>> = emptyMap()
 
     // Always-alive tight WRAP_CONTENT native Floating Toggle Ball
     private var toggleBallView: PlayToggleBallView? = null
@@ -305,11 +310,27 @@ class FloatingOverlayService :
     }
 
     private fun safeAddView(view: View, params: WindowManager.LayoutParams): Boolean {
-        if (isDestroyed || !Settings.canDrawOverlays(this)) return false
+        if (isDestroyed || !PermissionGuards.safeCanDrawOverlays(this)) return false
         if (view.isAttachedToWindow || view.parent != null) {
             return safeUpdateViewLayout(view, params)
         }
-        return runCatching { windowManager.addView(view, params) }.isSuccess
+        return try {
+            windowManager.addView(view, params)
+            true
+        } catch (e: SecurityException) {
+            android.util.Log.e(TAG, "Overlay addView denied (permission revoked?): ${e.message}")
+            reportWarning("Overlay permission was revoked — re-grant 'Display over other apps'")
+            false
+        } catch (e: IllegalStateException) {
+            android.util.Log.e(TAG, "Overlay addView invalid state: ${e.message}")
+            false
+        } catch (e: NullPointerException) {
+            android.util.Log.e(TAG, "Overlay addView null state: ${e.message}")
+            false
+        } catch (t: Throwable) {
+            android.util.Log.e(TAG, "Overlay addView failed", t)
+            false
+        }
     }
 
     private fun safeUpdateViewLayout(view: View?, params: WindowManager.LayoutParams): Boolean {
@@ -383,14 +404,28 @@ class FloatingOverlayService :
 
     override fun onCreate() {
         super.onCreate()
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-        displayManager.registerDisplayListener(displayListener, mainHandler)
-        val (w, h) = getScreenDimensionsPx()
-        lastScreenWidthPx = w
-        lastScreenHeightPx = h
-        syncDisplayRefreshRate()
-        createNotificationChannel()
+        try {
+            windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            displayManager.registerDisplayListener(displayListener, mainHandler)
+            val (w, h) = getScreenDimensionsPx()
+            lastScreenWidthPx = w
+            lastScreenHeightPx = h
+            syncDisplayRefreshRate()
+            createNotificationChannel()
+        } catch (e: SecurityException) {
+            android.util.Log.e(TAG, "Overlay service init denied: ${e.message}")
+            reportWarning("Overlay service lacked system permissions on startup")
+            stopSelf()
+        } catch (e: IllegalStateException) {
+            android.util.Log.e(TAG, "Overlay service init invalid state: ${e.message}")
+            reportWarning("Overlay service failed to initialize — please reopen app")
+            stopSelf()
+        } catch (e: NullPointerException) {
+            android.util.Log.e(TAG, "Overlay service init encountered null system service: ${e.message}")
+            reportWarning("System window service unavailable — restart Nexus Control")
+            stopSelf()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -400,8 +435,23 @@ class FloatingOverlayService :
             return START_NOT_STICKY
         }
 
-        if (!Settings.canDrawOverlays(this)) {
+        if (!PermissionGuards.safeCanDrawOverlays(this)) {
+            reportWarning("Overlay permission missing — grant 'Display over other apps' to start")
             performFullShutdownCleanup()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val appContainer = PermissionGuards.safeAppContainer(this)
+        if (appContainer == null) {
+            reportWarning("App state not initialized yet — reopen Nexus Control and retry")
+            performFullShutdownCleanup()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!::windowManager.isInitialized || !::displayManager.isInitialized) {
+            reportWarning("Overlay window manager unavailable — restart Nexus Control")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -409,19 +459,39 @@ class FloatingOverlayService :
         isDestroyed = false
         hasPerformedShutdownCleanup = false
 
-        val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        val promoted = try {
+            val notification = buildNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (e: SecurityException) {
+            android.util.Log.e(TAG, "startForeground denied: ${e.message}")
+            reportWarning("Notification/foreground service permission denied — re-enable notifications")
+            false
+        } catch (e: IllegalStateException) {
+            android.util.Log.e(TAG, "startForeground disallowed in current state: ${e.message}")
+            reportWarning("Android blocked starting overlay in background — launch from Nexus Control")
+            false
+        } catch (e: NullPointerException) {
+            android.util.Log.e(TAG, "startForeground hit null notification state: ${e.message}")
+            reportWarning("Overlay notification failed to build — reopen Nexus Control")
+            false
+        }
+        if (!promoted) {
+            performFullShutdownCleanup()
+            stopSelf()
+            return START_NOT_STICKY
         }
 
-        val appContainer = PojavControlApp.from(this).container
+        clearWarning()
         val (w, h) = getScreenDimensionsPx()
         lastScreenWidthPx = w
         lastScreenHeightPx = h
@@ -434,20 +504,20 @@ class FloatingOverlayService :
             windowManager = windowManager,
             shizukuBridge = appContainer.shizukuBridge,
             onRaiseOverlayControlsAboveTouchLayer = {
+                // Controls sit above the pre-attached MC touch layer without rebuilding or flickering.
                 postSafe {
                     if (!isDestroyed && isMcCursorModeActive()) {
                         runCatching {
-                            rebuildControlWindows(force = true)
-                            ensureToggleBallOnTop()
-                            ensureCursorModeToggleOnTop()
+                            mcCursorController?.ensureCursorViewOnTop()
                         }.onFailure { t ->
-                            android.util.Log.e("FloatingOverlayService", "Failed raising overlay controls above MC layer", t)
+                            android.util.Log.e("FloatingOverlayService", "Failed raising MC cursor overlay", t)
                         }
                     }
                 }
             }
         )
         appContainer.inputDispatcher.unobstructedPointResolver = ::resolveUnobstructedGamePoint
+        appContainer.inputDispatcher.mappedMouseButtonPointResolver = ::resolveMappedMouseButtonPoint
         appContainer.inputDispatcher.onPrepareMousePassThrough = null
         appContainer.inputDispatcher.onMouseClickPassThroughComplete = null
         appContainer.inputDispatcher.onPrepareCameraTouchDown = null
@@ -631,7 +701,8 @@ class FloatingOverlayService :
 
     private fun ensureOverlayPermissionOrShutdown(): Boolean {
         if (isDestroyed) return false
-        if (!Settings.canDrawOverlays(this)) {
+        if (!PermissionGuards.safeCanDrawOverlays(this)) {
+            reportWarning("Overlay permission was revoked — overlay paused safely")
             performFullShutdownCleanup()
             stopSelf()
             return false
@@ -663,15 +734,14 @@ class FloatingOverlayService :
         if (!ensureOverlayPermissionOrShutdown()) return
         PojavControlApp.from(this).container.inputDispatcher.sandboxOnlyMode = false
 
-        // Attach the background touch-to-mouse surface ONCE strictly below all controls
-        // (pass-through when cursor is OFF or during Camera Mode initial ACTION_DOWN settle)
-        // so toggling cursor never rebuilds controls or swallows injected game touches.
+        // Attach background capture surfaces ONCE strictly below all controls
+        // so toggling between M-A and M-C NEVER rebuilds controls or flickers.
         ensureVirtualCursorBgAttached(
             initiallyTouchable = shouldShowVirtualCursor() &&
                 !isCameraCursorModeActive() &&
                 !isMcCursorModeActive()
         )
-        syncVirtualMouseWindows()
+        mcCursorController?.preAttachTouchSurfaceHidden()
 
         rebuildControlWindows()
 
@@ -684,6 +754,11 @@ class FloatingOverlayService :
         // Always keep the native Floating Toggle Ball & Cursor Mode Toggle on top of controls
         ensureToggleBallOnTop()
         syncCursorModeToggleWindow()
+
+        // Pre-attach the non-touchable MC cursor overlay on top of everything once, then toggle visibility in place
+        val (sw, sh) = cachedScreenDimensionsPx()
+        mcCursorController?.preAttachCursorOverlayHidden(sw, sh)
+        syncVirtualMouseWindows()
     }
 
     private fun persistDraftProfile(showToast: Boolean) {
@@ -815,14 +890,22 @@ class FloatingOverlayService :
     }
 
     private fun getScreenDimensionsPx(): Pair<Int, Int> {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = windowManager.currentWindowMetrics.bounds
-            Pair(bounds.width(), bounds.height())
-        } else {
-            val dm = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            windowManager.defaultDisplay.getRealMetrics(dm)
-            Pair(dm.widthPixels, dm.heightPixels)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = windowManager.currentWindowMetrics.bounds
+                Pair(bounds.width().coerceAtLeast(1), bounds.height().coerceAtLeast(1))
+            } else {
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay?.getRealMetrics(dm)
+                Pair(dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1))
+            }
+        } catch (e: IllegalStateException) {
+            android.util.Log.w(TAG, "getScreenDimensionsPx invalid state: ${e.message}")
+            Pair(resources.displayMetrics.widthPixels.coerceAtLeast(1), resources.displayMetrics.heightPixels.coerceAtLeast(1))
+        } catch (e: NullPointerException) {
+            android.util.Log.w(TAG, "getScreenDimensionsPx null display: ${e.message}")
+            Pair(resources.displayMetrics.widthPixels.coerceAtLeast(1), resources.displayMetrics.heightPixels.coerceAtLeast(1))
         }
     }
 
@@ -939,8 +1022,20 @@ class FloatingOverlayService :
 
     private fun refreshOcclusionSnapshot() {
         val rects = ArrayList<RectF>(controlWindows.size + 1)
+        val mappedPoints = HashMap<Int, Pair<Float, Float>>(3)
         for (i in controlWindows.indices) {
-            rects.add(RectF(controlWindows[i].rectPx))
+            val win = controlWindows[i]
+            val r = RectF(win.rectPx)
+            rects.add(r)
+            if (!isEditMode && win.control.type != ControlType.JOYSTICK && !win.control.isMacroEnabled()) {
+                val effectiveCode = resolveEffectiveButtonKeyCode(win.control)
+                if (effectiveCode == MouseKeyCodes.MOUSE_LMB ||
+                    effectiveCode == MouseKeyCodes.MOUSE_RMB ||
+                    effectiveCode == MouseKeyCodes.MOUSE_MMB
+                ) {
+                    mappedPoints.putIfAbsent(effectiveCode, Pair(r.centerX(), r.centerY()))
+                }
+            }
         }
         val ball = toggleBallView
         val bp = toggleBallParams
@@ -957,6 +1052,11 @@ class FloatingOverlayService :
             rects.add(RectF(mp.x.toFloat(), mp.y.toFloat(), (mp.x + mw).toFloat(), (mp.y + mh).toFloat()))
         }
         occlusionRectsSnapshot = rects
+        mappedMousePointsSnapshot = mappedPoints
+    }
+
+    private fun resolveMappedMouseButtonPoint(code: Int): Pair<Float, Float>? {
+        return mappedMousePointsSnapshot[code]
     }
 
     private fun isPointOccludedByOverlay(x: Float, y: Float): Boolean {
@@ -1206,6 +1306,7 @@ class FloatingOverlayService :
             updateControlPassThroughForCursorTip(dispatcher.cursorScreenX, dispatcher.cursorScreenY, force = true)
         }
         ensureToggleBallOnTop()
+        mcCursorController?.ensureCursorViewOnTop()
     }
 
     private fun addControlWindow(
@@ -1604,7 +1705,7 @@ class FloatingOverlayService :
     }
 
     private fun syncCursorModeToggleWindow() {
-        if (isDestroyed || !Settings.canDrawOverlays(this)) return
+        if (isDestroyed || !PermissionGuards.safeCanDrawOverlays(this)) return
         val settings = settingsFlowState.value
         val activeInputMode = settings.resolveOverlayInputMode()
         val density = resources.displayMetrics.density
@@ -1643,6 +1744,9 @@ class FloatingOverlayService :
             }
         ).apply {
             onPhysicalMouseGenericMotion = ::forwardPhysicalMouseGenericMotion
+            onMouseBackKey = { pressed ->
+                handlePhysicalMouseButton(MotionEvent.BUTTON_SECONDARY, pressed)
+            }
             updateState(settings.virtualCursorEnabled, activeInputMode)
         }
 
@@ -1753,8 +1857,8 @@ class FloatingOverlayService :
         appContainer.inputDispatcher.cameraLookMode = nextCameraLookMode
 
         syncVirtualMouseWindows()
+        // Update toggle button label & styling strictly in place (no removeView/addView flicker)
         cursorModeToggleView?.updateState(true, mode)
-        ensureCursorModeToggleOnTop()
         serviceScope.launch {
             appContainer.settingsRepository.applyOverlayInputMode(mode, enabled = true)
         }
@@ -2098,12 +2202,7 @@ class FloatingOverlayService :
         }
 
         if (virtualCursorBgView == null || virtualCursorBgParams == null) {
-            val newlyAttached = ensureVirtualCursorBgAttached(initiallyTouchable = shouldEnable)
-            if (newlyAttached && controlWindows.isNotEmpty()) {
-                rebuildControlWindows(force = true)
-                ensureToggleBallOnTop()
-                ensureCursorModeToggleOnTop()
-            }
+            ensureVirtualCursorBgAttached(initiallyTouchable = shouldEnable)
             syncRawMouseConsumptionFlags()
             if (cameraPointerActiveOnSurface ||
                 appContainer.inputDispatcher.isCameraTouchActive ||
@@ -3262,6 +3361,7 @@ class FloatingOverlayService :
         val appContainer = PojavControlApp.from(this).container
         val dispatcher = appContainer.inputDispatcher
         dispatcher.unobstructedPointResolver = null
+        dispatcher.mappedMouseButtonPointResolver = null
         dispatcher.onPrepareMousePassThrough = null
         dispatcher.onMouseClickPassThroughComplete = null
         dispatcher.onPrepareCameraTouchDown = null
@@ -3313,6 +3413,7 @@ class FloatingOverlayService :
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        private const val TAG = "FloatingOverlayService"
         private const val CHANNEL_ID = "pojav_control_overlay_channel"
         private const val NOTIFICATION_ID = 7001
         private const val UNOBSTRUCTED_MOUSE_STRIP_PX = 4
@@ -3326,15 +3427,45 @@ class FloatingOverlayService :
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
-        fun start(context: Context, editMode: Boolean = false) {
+        private val _lastWarning = MutableStateFlow<String?>(null)
+        val lastWarning: StateFlow<String?> = _lastWarning.asStateFlow()
+
+        fun reportWarning(message: String) {
+            _lastWarning.value = message
+        }
+
+        fun clearWarning() {
+            _lastWarning.value = null
+        }
+
+        fun start(context: Context, editMode: Boolean = false): Boolean {
+            if (!PermissionGuards.safeCanDrawOverlays(context)) {
+                reportWarning("Overlay permission missing — grant 'Display over other apps'")
+                return false
+            }
             val intent = Intent(context, FloatingOverlayService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_START_EDIT_MODE, editMode)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                true
+            } catch (e: SecurityException) {
+                android.util.Log.e(TAG, "Failed to start overlay service (SecurityException)", e)
+                reportWarning("Permission denied while starting overlay — check system permissions")
+                false
+            } catch (e: IllegalStateException) {
+                android.util.Log.e(TAG, "Failed to start overlay service (IllegalStateException)", e)
+                reportWarning("Android blocked overlay launch — open Nexus Control and try again")
+                false
+            } catch (e: NullPointerException) {
+                android.util.Log.e(TAG, "Failed to start overlay service (NullPointerException)", e)
+                reportWarning("Overlay service could not start — please restart the app")
+                false
             }
         }
 
@@ -3342,7 +3473,15 @@ class FloatingOverlayService :
             val intent = Intent(context, FloatingOverlayService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (e: SecurityException) {
+                android.util.Log.w(TAG, "stop overlay denied: ${e.message}")
+            } catch (e: IllegalStateException) {
+                android.util.Log.w(TAG, "stop overlay invalid state: ${e.message}")
+            } catch (e: NullPointerException) {
+                android.util.Log.w(TAG, "stop overlay hit null state: ${e.message}")
+            }
         }
     }
 }
@@ -3576,7 +3715,7 @@ private fun OverlayQuickMenuCard(
                     }
                 }
 
-                // Camera Look Mode Selector: Mode A (Native Mouse) vs Mode B (Touch-Drag Anti-Fluctuation)
+                // Camera Look Mode Selector: Mode A (Native Mouse)
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(
                         text = "CAMERA LOOK MODE",

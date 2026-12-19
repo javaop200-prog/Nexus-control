@@ -25,6 +25,7 @@ import com.example.model.ControlProfile
 import com.example.model.InputBackendPreference
 import com.example.model.OverlaySettings
 import com.example.overlay.FloatingOverlayService
+import com.example.util.PermissionGuards
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -37,7 +38,8 @@ import java.util.Locale
 
 data class PermissionSnapshot(
     val overlayGranted: Boolean = false,
-    val notificationGranted: Boolean = true
+    val notificationGranted: Boolean = true,
+    val accessibilityEnabledInSettings: Boolean = false
 )
 
 data class InstalledAppItem(
@@ -55,6 +57,7 @@ data class DashboardUiState(
     val shizukuDiagnostics: ShizukuDiagnostics = ShizukuDiagnostics(),
     val accessibilityConnected: Boolean = false,
     val overlayRunning: Boolean = false,
+    val overlayWarning: String? = null,
     val installedApps: List<InstalledAppItem> = emptyList(),
     val isLoadingApps: Boolean = false,
     val lastLaunchedPackage: String? = null,
@@ -80,6 +83,7 @@ class DashboardViewModel(
         container.shizukuBridge.diagnostics,
         ControlAccessibilityService.isConnected,
         FloatingOverlayService.isRunning,
+        FloatingOverlayService.lastWarning,
         _installedApps,
         _isLoadingApps,
         _lastLaunchedApp
@@ -87,7 +91,7 @@ class DashboardViewModel(
         @Suppress("UNCHECKED_CAST")
         val diag = values[3] as ShizukuDiagnostics
         @Suppress("UNCHECKED_CAST")
-        val lastApp = values[8] as Pair<String?, String?>
+        val lastApp = values[9] as Pair<String?, String?>
         DashboardUiState(
             profiles = values[0] as List<ControlProfile>,
             settings = values[1] as OverlaySettings,
@@ -96,8 +100,9 @@ class DashboardViewModel(
             shizukuDiagnostics = diag,
             accessibilityConnected = values[4] as Boolean,
             overlayRunning = values[5] as Boolean,
-            installedApps = values[6] as List<InstalledAppItem>,
-            isLoadingApps = values[7] as Boolean,
+            overlayWarning = values[6] as String?,
+            installedApps = values[7] as List<InstalledAppItem>,
+            isLoadingApps = values[8] as Boolean,
             lastLaunchedPackage = lastApp.first,
             lastLaunchedAppName = lastApp.second
         )
@@ -110,19 +115,19 @@ class DashboardViewModel(
     fun refreshSystemStatus(context: Context) {
         val appContext = context.applicationContext
         viewModelScope.launch(Dispatchers.IO) {
-            val overlayGranted = Settings.canDrawOverlays(appContext)
-            val notifGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) ==
-                    PackageManager.PERMISSION_GRANTED
-            } else {
-                true
-            }
+            val overlayGranted = PermissionGuards.safeCanDrawOverlays(appContext)
+            val notifGranted = PermissionGuards.safeIsPostNotificationsGranted(appContext)
+            val a11yEnabledInSettings = ControlAccessibilityService.isEnabledInSettings(appContext)
             _permissions.value = PermissionSnapshot(
                 overlayGranted = overlayGranted,
-                notificationGranted = notifGranted
+                notificationGranted = notifGranted,
+                accessibilityEnabledInSettings = a11yEnabledInSettings
             )
+            if (overlayGranted && FloatingOverlayService.lastWarning.value?.contains("Overlay permission", ignoreCase = true) == true) {
+                FloatingOverlayService.clearWarning()
+            }
             loadLastLaunchedAppInternal(appContext)
-            container.shizukuBridge.refreshStatus()
+            runCatching { container.shizukuBridge.refreshStatus() }
         }
     }
 

@@ -323,13 +323,76 @@ class ShizukuBridge(private val context: Context) {
         }
     }
 
+    private fun safePingBinder(): Boolean {
+        return try {
+            Shizuku.pingBinder()
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Shizuku.pingBinder denied: ${e.message}")
+            false
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Shizuku.pingBinder invalid state: ${e.message}")
+            false
+        } catch (e: NullPointerException) {
+            Log.w(TAG, "Shizuku.pingBinder hit null state: ${e.message}")
+            false
+        } catch (t: Throwable) {
+            Log.w(TAG, "Shizuku.pingBinder failed: ${t.message}")
+            false
+        }
+    }
+
+    private fun safeHasPermission(): Boolean {
+        return try {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Shizuku.checkSelfPermission denied: ${e.message}")
+            false
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Shizuku.checkSelfPermission invalid state: ${e.message}")
+            false
+        } catch (e: NullPointerException) {
+            Log.w(TAG, "Shizuku.checkSelfPermission hit null state: ${e.message}")
+            false
+        } catch (t: Throwable) {
+            Log.w(TAG, "Shizuku.checkSelfPermission failed: ${t.message}")
+            false
+        }
+    }
+
     fun register() {
-        runCatching {
+        try {
             Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
             Shizuku.addBinderDeadListener(binderDeadListener)
             Shizuku.addRequestPermissionResultListener(permissionResultListener)
             bridgeScope.launch { refreshStatus() }
-        }.onFailure { err ->
+        } catch (e: SecurityException) {
+            _status.value = ShizukuStatus.PERMISSION_REQUIRED
+            _diagnostics.update {
+                it.copy(
+                    status = ShizukuStatus.PERMISSION_REQUIRED,
+                    activeChannel = "Shizuku access denied",
+                    lastError = "Shizuku permission denied after update: ${e.message}"
+                )
+            }
+        } catch (e: IllegalStateException) {
+            _status.value = ShizukuStatus.UNAVAILABLE
+            _diagnostics.update {
+                it.copy(
+                    status = ShizukuStatus.UNAVAILABLE,
+                    activeChannel = "Shizuku unavailable",
+                    lastError = "Shizuku binder not ready: ${e.message}"
+                )
+            }
+        } catch (e: NullPointerException) {
+            _status.value = ShizukuStatus.UNAVAILABLE
+            _diagnostics.update {
+                it.copy(
+                    status = ShizukuStatus.UNAVAILABLE,
+                    activeChannel = "Shizuku unavailable",
+                    lastError = "Shizuku binder returned null state"
+                )
+            }
+        } catch (err: Throwable) {
             _diagnostics.update {
                 it.copy(lastError = "Failed to register Shizuku listeners: ${err.message}")
             }
@@ -338,11 +401,17 @@ class ShizukuBridge(private val context: Context) {
 
     fun unregister() {
         cancelAutoReconnect()
-        runCatching {
+        try {
             Shizuku.removeBinderReceivedListener(binderReceivedListener)
             Shizuku.removeBinderDeadListener(binderDeadListener)
             Shizuku.removeRequestPermissionResultListener(permissionResultListener)
             clearConnections(unbindRemote = true)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Shizuku unregister ignored: ${e.message}")
+        } catch (e: NullPointerException) {
+            Log.w(TAG, "Shizuku unregister hit null state: ${e.message}")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Shizuku unregister error: ${t.message}")
         }
     }
 
@@ -364,7 +433,7 @@ class ShizukuBridge(private val context: Context) {
 
     fun refreshStatus() {
         val installed = isShizukuAppInstalled()
-        val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        val binderAlive = safePingBinder()
 
         if (!binderAlive) {
             clearConnections(unbindRemote = false)
@@ -396,9 +465,7 @@ class ShizukuBridge(private val context: Context) {
             return
         }
 
-        val granted = runCatching {
-            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        }.getOrDefault(false)
+        val granted = safeHasPermission()
 
         if (!granted) {
             _status.value = ShizukuStatus.PERMISSION_REQUIRED
@@ -427,7 +494,7 @@ class ShizukuBridge(private val context: Context) {
      */
     fun requestPermissionOrActivate(): ShizukuActivationResult {
         val installed = isShizukuAppInstalled()
-        val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        val binderAlive = safePingBinder()
 
         if (!binderAlive) {
             _status.value = ShizukuStatus.UNAVAILABLE
@@ -443,12 +510,12 @@ class ShizukuBridge(private val context: Context) {
             return if (installed) ShizukuActivationResult.SHIZUKU_NOT_RUNNING else ShizukuActivationResult.SHIZUKU_NOT_INSTALLED
         }
 
-        return runCatching {
+        return try {
             if (Shizuku.isPreV11()) {
                 _diagnostics.update { it.copy(lastError = "Shizuku v11+ required") }
                 return ShizukuActivationResult.ERROR
             }
-            if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+            if (safeHasPermission()) {
                 val alreadyConnected = isUserServiceAlive()
                 initializeChannels(forceRebind = !alreadyConnected)
                 if (alreadyConnected) ShizukuActivationResult.ALREADY_CONNECTED
@@ -466,11 +533,24 @@ class ShizukuBridge(private val context: Context) {
                 Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
                 ShizukuActivationResult.PERMISSION_REQUESTED
             }
-        }.onFailure { err ->
+        } catch (e: SecurityException) {
+            _status.value = ShizukuStatus.PERMISSION_REQUIRED
+            _diagnostics.update { it.copy(status = ShizukuStatus.PERMISSION_REQUIRED, lastError = "Shizuku permission denied: ${e.message}") }
+            ShizukuActivationResult.ERROR
+        } catch (e: IllegalStateException) {
+            _status.value = ShizukuStatus.UNAVAILABLE
+            _diagnostics.update { it.copy(status = ShizukuStatus.UNAVAILABLE, lastError = "Shizuku binder disconnected: ${e.message}") }
+            ShizukuActivationResult.ERROR
+        } catch (e: NullPointerException) {
+            _status.value = ShizukuStatus.UNAVAILABLE
+            _diagnostics.update { it.copy(status = ShizukuStatus.UNAVAILABLE, lastError = "Shizuku binder returned null state") }
+            ShizukuActivationResult.ERROR
+        } catch (err: Throwable) {
             _diagnostics.update {
                 it.copy(lastError = "Shizuku request failed: ${err.message}")
             }
-        }.getOrDefault(ShizukuActivationResult.ERROR)
+            ShizukuActivationResult.ERROR
+        }
     }
 
     /**
@@ -1863,6 +1943,105 @@ class ShizukuBridge(private val context: Context) {
         } catch (t: Throwable) {
             Log.e(TAG, "mcMouseReset AIDL call failed", t)
             remoteService = null
+        }
+    }
+
+    // ==================== MULTI-TOUCH VIRTUAL POINTERS (MC LMB & MAPPED LMB/RMB) ====================
+
+    fun injectVirtualTouchDown(pointerId: Int, x: Float, y: Float): Boolean {
+        if (!x.isFinite() || !y.isFinite()) return false
+        val svc = getAliveMcService("injectVirtualTouchDown")
+        if (svc != null) {
+            try {
+                if (svc.injectVirtualTouchDown(pointerId, x, y)) return true
+            } catch (t: Throwable) {
+                Log.e(TAG, "injectVirtualTouchDown AIDL call failed (pointerId=$pointerId)", t)
+                remoteService = null
+                if (overlaySessionActive) {
+                    scheduleAutoReconnect("UserService lost during injectVirtualTouchDown")
+                }
+            }
+        }
+        val binderInj = directBinderInjector ?: return false
+        return try {
+            virtualTouchDispatcher.down(pointerId, x, y, SystemClock.uptimeMillis()) {
+                invokeBinderInject(binderInj, it)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "injectVirtualTouchDown binder fallback failed (pointerId=$pointerId)", t)
+            false
+        }
+    }
+
+    fun injectVirtualTouchMove(pointerId: Int, x: Float, y: Float): Boolean {
+        if (!x.isFinite() || !y.isFinite()) return false
+        val svc = getAliveMcService("injectVirtualTouchMove")
+        if (svc != null) {
+            try {
+                if (svc.injectVirtualTouchMove(pointerId, x, y)) return true
+            } catch (t: Throwable) {
+                Log.e(TAG, "injectVirtualTouchMove AIDL call failed (pointerId=$pointerId)", t)
+                remoteService = null
+                if (overlaySessionActive) {
+                    scheduleAutoReconnect("UserService lost during injectVirtualTouchMove")
+                }
+            }
+        }
+        val binderInj = directBinderInjector ?: return false
+        return try {
+            virtualTouchDispatcher.move(pointerId, x, y, SystemClock.uptimeMillis()) {
+                invokeBinderInject(binderInj, it)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "injectVirtualTouchMove binder fallback failed (pointerId=$pointerId)", t)
+            false
+        }
+    }
+
+    fun injectVirtualTouchUp(pointerId: Int, x: Float, y: Float): Boolean {
+        val safeX = if (x.isFinite()) x else 0f
+        val safeY = if (y.isFinite()) y else 0f
+        val svc = remoteService
+        if (svc != null) {
+            try {
+                if (svc.asBinder()?.isBinderAlive == true && svc.injectVirtualTouchUp(pointerId, safeX, safeY)) {
+                    return true
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "injectVirtualTouchUp AIDL call failed (pointerId=$pointerId)", t)
+                remoteService = null
+            }
+        }
+        val binderInj = directBinderInjector ?: return false
+        return try {
+            virtualTouchDispatcher.up(pointerId, safeX, safeY, SystemClock.uptimeMillis()) {
+                invokeBinderInject(binderInj, it)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "injectVirtualTouchUp binder fallback failed (pointerId=$pointerId)", t)
+            false
+        }
+    }
+
+    fun releaseAllVirtualTouches() {
+        val svc = remoteService
+        if (svc != null) {
+            try {
+                if (svc.asBinder()?.isBinderAlive == true) {
+                    svc.releaseAllVirtualTouches()
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "releaseAllVirtualTouches AIDL call failed", t)
+                remoteService = null
+            }
+        }
+        val binderInj = directBinderInjector ?: return
+        try {
+            virtualTouchDispatcher.releaseAllPointers(SystemClock.uptimeMillis()) {
+                invokeBinderInject(binderInj, it)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "releaseAllVirtualTouches binder fallback failed", t)
         }
     }
 

@@ -204,7 +204,7 @@ enum class CameraLookMode(
     );
 
     companion object {
-        /** Backward-compatible parser: legacy `TOUCH_DRAG` / `M-B` / `MB` safely fall back to [NATIVE_MOUSE]. */
+        /** Backward-compatible parser: legacy or unknown storage values safely fall back to [NATIVE_MOUSE]. */
         fun fromStorageValue(raw: String?): CameraLookMode {
             if (raw.isNullOrBlank()) return NATIVE_MOUSE
             return runCatching { valueOf(raw.trim().uppercase()) }.getOrDefault(NATIVE_MOUSE)
@@ -226,7 +226,7 @@ enum class OverlayInputMode(
     ),
     MODE_C_VIRTUAL_MOUSE(
         badgeLabel = "M-C",
-        displayName = "Normal Virtual Mouse Mode",
+        displayName = "Virtual Cursor",
         cursorMode = CursorMode.VISIBLE,
         cameraLookMode = null
     );
@@ -237,7 +237,7 @@ enum class OverlayInputMode(
     }
 
     companion object {
-        /** Backward-compatible parser: legacy `MODE_B_TOUCH_DRAG` / `M-B` / `MB` safely fall back to [MODE_A_NATIVE_MOUSE]. */
+        /** Backward-compatible parser: legacy or unknown storage values safely fall back to [MODE_A_NATIVE_MOUSE]. */
         fun fromStorageValue(raw: String?): OverlayInputMode {
             if (raw.isNullOrBlank()) return MODE_A_NATIVE_MOUSE
             val normalized = raw.trim().uppercase()

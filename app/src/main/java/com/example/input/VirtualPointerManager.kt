@@ -234,6 +234,12 @@ class VirtualPointerTable {
         const val RESERVED_MC_MOUSE_ID = KeyEventMetadata.MC_MOUSE_POINTER_ID
         const val VIRTUAL_TOUCH_POINTER_ID = KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID
         const val CAMERA_TOUCH_POINTER_ID = KeyEventMetadata.CAMERA_TOUCH_POINTER_ID
+        const val MC_TOUCH_LMB_POINTER_ID = KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID
+        const val MAPPED_LMB_POINTER_ID = KeyEventMetadata.MAPPED_LMB_POINTER_ID
+        const val MAPPED_RMB_POINTER_ID = KeyEventMetadata.MAPPED_RMB_POINTER_ID
+        const val MAPPED_MMB_POINTER_ID = KeyEventMetadata.MAPPED_MMB_POINTER_ID
+        const val ACTIVE_TOUCH_PRESSURE = 1.0f
+        const val ACTIVE_TOUCH_SIZE = 0.1f
         const val MAX_POINTERS = 16
     }
 }
@@ -259,7 +265,7 @@ class VirtualTouchMotionDispatcher(
     private val coordsByCount = Array(VirtualPointerTable.MAX_POINTERS + 1) { count ->
         Array(count) {
             MotionEvent.PointerCoords().apply {
-                size = 0.25f
+                size = VirtualPointerTable.ACTIVE_TOUCH_SIZE
                 touchMajor = 14f
                 touchMinor = 14f
             }
@@ -343,8 +349,8 @@ class VirtualTouchMotionDispatcher(
             c.clear()
             c.x = snap.x
             c.y = snap.y
-            c.pressure = snap.pressure
-            c.size = if (snap.pressure > 0f) 0.25f else 0f
+            c.pressure = if (snap.pressure > 0f) VirtualPointerTable.ACTIVE_TOUCH_PRESSURE else 0f
+            c.size = if (snap.pressure > 0f) VirtualPointerTable.ACTIVE_TOUCH_SIZE else 0f
             c.touchMajor = if (snap.pressure > 0f) 14f else 0f
             c.touchMinor = if (snap.pressure > 0f) 14f else 0f
         }

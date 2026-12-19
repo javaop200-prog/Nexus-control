@@ -2,15 +2,18 @@ package com.example.input
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Context
 import android.content.Intent
 import android.graphics.Path
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import androidx.annotation.RequiresApi
+import com.example.util.PermissionGuards
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -160,10 +163,18 @@ class ControlAccessibilityService : AccessibilityService() {
 
     private fun clampToDisplay(x: Float, y: Float): Pair<Float, Float>? {
         if (!x.isFinite() || !y.isFinite()) return null
-        val dm = resources.displayMetrics
-        val maxX = (dm.widthPixels - 1).coerceAtLeast(1).toFloat()
-        val maxY = (dm.heightPixels - 1).coerceAtLeast(1).toFloat()
-        return x.coerceIn(1f, maxX) to y.coerceIn(1f, maxY)
+        return try {
+            val dm = resources?.displayMetrics ?: return null
+            val maxX = (dm.widthPixels - 1).coerceAtLeast(1).toFloat()
+            val maxY = (dm.heightPixels - 1).coerceAtLeast(1).toFloat()
+            x.coerceIn(1f, maxX) to y.coerceIn(1f, maxY)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Display metrics unavailable: ${e.message}")
+            null
+        } catch (e: NullPointerException) {
+            Log.w(TAG, "Display metrics null: ${e.message}")
+            null
+        }
     }
 
     private fun clampBoundsToDisplay(
@@ -458,10 +469,21 @@ class ControlAccessibilityService : AccessibilityService() {
     fun dispatchTapAt(x: Float, y: Float, durationMs: Long = 25L): Boolean {
         val (safeX, safeY) = clampToDisplay(x, y) ?: return false
         if (!tryAcquireGestureSlot()) return false
-        val path = Path().apply { moveTo(safeX, safeY) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(10L, 120L))
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        val ok = runCatching { dispatchGesture(gesture, gestureCallback, null) }.getOrDefault(false)
+        val ok = try {
+            val path = Path().apply { moveTo(safeX, safeY) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(10L, 120L))
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, gestureCallback, null)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Accessibility tap denied: ${e.message}")
+            false
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Accessibility tap invalid state: ${e.message}")
+            false
+        } catch (e: NullPointerException) {
+            Log.w(TAG, "Accessibility tap hit null state: ${e.message}")
+            false
+        }
         if (!ok) {
             gestureInFlight.set(false)
         }
@@ -472,13 +494,24 @@ class ControlAccessibilityService : AccessibilityService() {
         val (sx, sy) = clampToDisplay(startX, startY) ?: return false
         val (ex, ey) = clampToDisplay(endX, endY) ?: return false
         if (!tryAcquireGestureSlot()) return false
-        val path = Path().apply {
-            moveTo(sx, sy)
-            lineTo(ex, ey)
+        val ok = try {
+            val path = Path().apply {
+                moveTo(sx, sy)
+                lineTo(ex, ey)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(16L, 200L))
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, gestureCallback, null)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Accessibility drag denied: ${e.message}")
+            false
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Accessibility drag invalid state: ${e.message}")
+            false
+        } catch (e: NullPointerException) {
+            Log.w(TAG, "Accessibility drag hit null state: ${e.message}")
+            false
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(16L, 200L))
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        val ok = runCatching { dispatchGesture(gesture, gestureCallback, null) }.getOrDefault(false)
         if (!ok) {
             gestureInFlight.set(false)
         }
@@ -487,14 +520,26 @@ class ControlAccessibilityService : AccessibilityService() {
 
     fun dispatchFallbackKey(keyCode: Int, isDown: Boolean): Boolean {
         if (!isDown) return true
-        return when (keyCode) {
-            KeyEvent.KEYCODE_ESCAPE -> performGlobalAction(GLOBAL_ACTION_BACK)
-            KeyEvent.KEYCODE_HOME -> performGlobalAction(GLOBAL_ACTION_HOME)
-            else -> false
+        return try {
+            when (keyCode) {
+                KeyEvent.KEYCODE_ESCAPE -> performGlobalAction(GLOBAL_ACTION_BACK)
+                KeyEvent.KEYCODE_HOME -> performGlobalAction(GLOBAL_ACTION_HOME)
+                else -> false
+            }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Accessibility global action denied: ${e.message}")
+            false
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Accessibility global action invalid state: ${e.message}")
+            false
+        } catch (e: NullPointerException) {
+            Log.w(TAG, "Accessibility global action hit null state: ${e.message}")
+            false
         }
     }
 
     companion object {
+        private const val TAG = "ControlA11yService"
         private const val GESTURE_STALE_TIMEOUT_MS = 180L
         private const val CAMERA_GESTURE_STALE_MS = 220L
         private const val CAMERA_RECENTER_PAUSE_MS = 10L
@@ -505,5 +550,12 @@ class ControlAccessibilityService : AccessibilityService() {
 
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+        fun isEnabledInSettings(context: Context?): Boolean {
+            return PermissionGuards.safeIsAccessibilityEnabledInSettings(
+                context,
+                ControlAccessibilityService::class.java
+            )
+        }
     }
 }

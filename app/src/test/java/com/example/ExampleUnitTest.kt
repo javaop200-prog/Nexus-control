@@ -7,6 +7,8 @@ import androidx.compose.ui.graphics.Color
 import com.example.data.ProfileJsonSerializer
 import com.example.input.InputDispatcher
 import com.example.input.KeyEventMetadata
+import com.example.input.MouseButtonProtocol
+import com.example.input.MouseButtonStateTracker
 import com.example.input.VirtualPointerTable
 import com.example.input.executeMacroSequence
 import com.example.model.AppTheme
@@ -221,6 +223,7 @@ class ExampleUnitTest {
 
         assertEquals("M-A", modeA.badgeLabel)
         assertEquals("M-C", modeC.badgeLabel)
+        assertEquals("Virtual Cursor", modeC.displayName)
 
         assertEquals(OverlayInputMode.MODE_A_NATIVE_MOUSE, OverlayInputMode.fromStorageValue("MODE_B_TOUCH_DRAG"))
         assertEquals(OverlayInputMode.MODE_A_NATIVE_MOUSE, OverlayInputMode.fromStorageValue("M-B"))
@@ -860,5 +863,93 @@ class ExampleUnitTest {
         assertFalse(guardB.get())
         assertEquals(listOf(KeyEvent.KEYCODE_Q, KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_E), eventsA)
         assertEquals(listOf(KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_2, KeyEvent.KEYCODE_3), eventsB)
+    }
+
+    @Test
+    fun mouseButtonStateTrackerDetectsBitmaskChangesDuringMovesAndBackKey() {
+        val tracker = MouseButtonStateTracker()
+        val changes = mutableListOf<Pair<Int, Boolean>>()
+
+        // Press LMB reported solely via buttonState bitmask on ACTION_MOVE/HOVER_MOVE
+        assertTrue(tracker.update(MotionEvent.BUTTON_PRIMARY) { btn, down -> changes.add(btn to down) })
+        assertTrue(tracker.isPressed(MotionEvent.BUTTON_PRIMARY))
+        assertFalse(tracker.isPressed(MotionEvent.BUTTON_SECONDARY))
+
+        // Holding LMB while pressing RMB emits ONLY RMB press
+        assertTrue(
+            tracker.update(MotionEvent.BUTTON_PRIMARY or MotionEvent.BUTTON_SECONDARY) { btn, down ->
+                changes.add(btn to down)
+            }
+        )
+        // Releasing LMB while keeping RMB held emits ONLY LMB release
+        assertTrue(tracker.update(MotionEvent.BUTTON_SECONDARY) { btn, down -> changes.add(btn to down) })
+        assertFalse(tracker.isPressed(MotionEvent.BUTTON_PRIMARY))
+        assertTrue(tracker.isPressed(MotionEvent.BUTTON_SECONDARY))
+
+        // Releasing all clears remaining RMB
+        tracker.releaseAll { btn, down -> changes.add(btn to down) }
+        assertEquals(0, tracker.currentMask())
+
+        assertEquals(
+            listOf(
+                MotionEvent.BUTTON_PRIMARY to true,
+                MotionEvent.BUTTON_SECONDARY to true,
+                MotionEvent.BUTTON_PRIMARY to false,
+                MotionEvent.BUTTON_SECONDARY to false
+            ),
+            changes
+        )
+
+        // Mouse KEYCODE_BACK interception matches SOURCE_MOUSE and SOURCE_MOUSE_RELATIVE only
+        assertTrue(MouseButtonProtocol.isMouseBackKey(KeyEvent.KEYCODE_BACK, InputDevice.SOURCE_MOUSE))
+        assertTrue(MouseButtonProtocol.isMouseBackKey(KeyEvent.KEYCODE_BACK, InputDevice.SOURCE_MOUSE_RELATIVE))
+        assertFalse(MouseButtonProtocol.isMouseBackKey(KeyEvent.KEYCODE_BACK, InputDevice.SOURCE_KEYBOARD))
+        assertFalse(MouseButtonProtocol.isMouseBackKey(KeyEvent.KEYCODE_SPACE, InputDevice.SOURCE_MOUSE))
+
+        // Minimum 40ms hold calculation
+        assertEquals(40L, MouseButtonProtocol.MIN_MAPPED_MOUSE_HOLD_MS)
+        assertEquals(25L, MouseButtonProtocol.computeRemainingHoldDelayMs(1000L, 1015L))
+        assertEquals(0L, MouseButtonProtocol.computeRemainingHoldDelayMs(1000L, 1040L))
+        assertEquals(0L, MouseButtonProtocol.computeRemainingHoldDelayMs(1000L, 1100L))
+    }
+
+    @Test
+    fun virtualPointerTableSupportsConcurrentWasdAndMappedLmbRmbWithRobloxSize() {
+        assertEquals(0.1f, VirtualPointerTable.ACTIVE_TOUCH_SIZE, 0.0001f)
+        assertEquals(1.0f, VirtualPointerTable.ACTIVE_TOUCH_PRESSURE, 0.0001f)
+
+        val table = VirtualPointerTable()
+        val wasdDown = table.down(KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID, 220f, 600f, 100L)!!
+        assertEquals(MotionEvent.ACTION_DOWN, wasdDown.action)
+        assertEquals(1, wasdDown.pointerCount)
+
+        // Mapped LMB pressed while WASD is held -> ACTION_POINTER_DOWN at index 1
+        val lmbDown = table.down(KeyEventMetadata.MAPPED_LMB_POINTER_ID, 1500f, 700f, 110L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_DOWN, lmbDown.action and MotionEvent.ACTION_MASK)
+        assertEquals(1, lmbDown.action shr MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        assertEquals(2, lmbDown.pointerCount)
+
+        // Mapped RMB pressed while WASD + LMB are held -> ACTION_POINTER_DOWN at index 2
+        val rmbDown = table.down(KeyEventMetadata.MAPPED_RMB_POINTER_ID, 1650f, 550f, 120L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_DOWN, rmbDown.action and MotionEvent.ACTION_MASK)
+        assertEquals(2, rmbDown.action shr MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        assertEquals(3, rmbDown.pointerCount)
+
+        // Releasing LMB lifts ONLY pointer index 1 via ACTION_POINTER_UP
+        val lmbUp = table.up(KeyEventMetadata.MAPPED_LMB_POINTER_ID, 1500f, 700f, 160L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_UP, lmbUp.action and MotionEvent.ACTION_MASK)
+        assertEquals(1, lmbUp.action shr MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        assertEquals(3, lmbUp.pointerCount)
+        assertEquals(2, table.activeCount())
+
+        // Releasing RMB lifts index 1, leaving WASD active
+        val rmbUp = table.up(KeyEventMetadata.MAPPED_RMB_POINTER_ID, 1650f, 550f, 170L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_UP, rmbUp.action and MotionEvent.ACTION_MASK)
+        assertEquals(1, table.activeCount())
+
+        // Final release emits ACTION_UP
+        val wasdUp = table.up(KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID, 220f, 600f, 180L)!!
+        assertEquals(MotionEvent.ACTION_UP, wasdUp.action)
+        assertEquals(0, table.activeCount())
     }
 }

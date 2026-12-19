@@ -20,6 +20,8 @@ import android.view.ViewConfiguration
 import android.widget.FrameLayout
 import com.example.input.InputDispatcher
 import com.example.input.KeyEventMetadata
+import com.example.input.MouseButtonProtocol
+import com.example.input.MouseButtonStateTracker
 import com.example.input.ShizukuStatus
 import com.example.model.CursorMode
 import com.example.model.JoystickShape
@@ -651,6 +653,18 @@ class PlayControlButtonView(
             return consumeAllRawMouseEvents || handled
         }
         return false
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (MouseButtonProtocol.isMouseBackKeyEvent(event)) {
+            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                inputDispatcher.sendControlAction(MouseKeyCodes.MOUSE_RMB, true, "MouseBackKey")
+            } else if (event.action == android.view.KeyEvent.ACTION_UP) {
+                inputDispatcher.sendControlAction(MouseKeyCodes.MOUSE_RMB, false, "MouseBackKey")
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun handleIsolatedTouchEvent(event: MotionEvent): Boolean {
@@ -1833,7 +1847,7 @@ class FullScreenVirtualMouseSurfaceView(
     private var vsyncRunning = false
 
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
-    private var physicalMouseButtonsDownMask = 0
+    private val mouseButtonTracker = MouseButtonStateTracker()
     private var downX = 0f
     private var downY = 0f
     private var downUptimeMs = 0L
@@ -1851,7 +1865,7 @@ class FullScreenVirtualMouseSurfaceView(
                 hasMoved = true
                 onMoveCursorDelta(frameDeltaBuf[0], frameDeltaBuf[1])
             }
-            if (isFingerDown || physicalMouseButtonsDownMask != 0 || motionProcessor.hasPendingMotion()) {
+            if (isFingerDown || mouseButtonTracker.currentMask() != 0 || motionProcessor.hasPendingMotion()) {
                 choreographer.postFrameCallback(this)
             } else {
                 vsyncRunning = false
@@ -1871,8 +1885,43 @@ class FullScreenVirtualMouseSurfaceView(
         stopVsyncLoop()
         motionProcessor.reset()
         physicalMouseReader.reset()
-        physicalMouseButtonsDownMask = 0
+        mouseButtonTracker.releaseAll { btn, pressed -> onPhysicalMouseButton(btn, pressed) }
         super.onDetachedFromWindow()
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (MouseButtonProtocol.isMouseBackKeyEvent(event)) {
+            when (event.action) {
+                android.view.KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) {
+                    mouseButtonTracker.setButton(MotionEvent.BUTTON_SECONDARY, true) { btn, pressed ->
+                        onPhysicalMouseButton(btn, pressed)
+                    }
+                }
+                android.view.KeyEvent.ACTION_UP -> {
+                    mouseButtonTracker.setButton(MotionEvent.BUTTON_SECONDARY, false) { btn, pressed ->
+                        onPhysicalMouseButton(btn, pressed)
+                    }
+                }
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (isPhysicalMouseMotionEvent(event)) {
+            val handled = handlePhysicalMouseEvent(event)
+            return consumeAllRawMouseEvents || handled
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
+    override fun onCapturedPointerEvent(event: MotionEvent): Boolean {
+        if (isPhysicalMouseMotionEvent(event)) {
+            val handled = handlePhysicalMouseEvent(event)
+            return consumeAllRawMouseEvents || handled
+        }
+        return super.onCapturedPointerEvent(event)
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
@@ -1920,15 +1969,42 @@ class FullScreenVirtualMouseSurfaceView(
                 }
                 return true
             }
-            MotionEvent.ACTION_BUTTON_PRESS,
-            MotionEvent.ACTION_BUTTON_RELEASE,
+            MotionEvent.ACTION_CANCEL -> {
+                mouseButtonTracker.releaseAll { btn, pressed ->
+                    onPhysicalMouseButton(btn, pressed)
+                }
+            }
+            MotionEvent.ACTION_BUTTON_PRESS -> {
+                val trackerChanged = mouseButtonTracker.update(event.buttonState) { btn, pressed ->
+                    onPhysicalMouseButton(btn, pressed)
+                }
+                val actionBtn = event.actionButton
+                if (!trackerChanged && actionBtn != 0) {
+                    mouseButtonTracker.setButton(actionBtn, true) { btn, pressed ->
+                        onPhysicalMouseButton(btn, pressed)
+                    }
+                }
+            }
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                val trackerChanged = mouseButtonTracker.update(event.buttonState) { btn, pressed ->
+                    onPhysicalMouseButton(btn, pressed)
+                }
+                val actionBtn = event.actionButton
+                if (!trackerChanged && actionBtn != 0) {
+                    mouseButtonTracker.setButton(actionBtn, false) { btn, pressed ->
+                        onPhysicalMouseButton(btn, pressed)
+                    }
+                }
+            }
             MotionEvent.ACTION_DOWN,
             MotionEvent.ACTION_UP,
             MotionEvent.ACTION_MOVE,
-            MotionEvent.ACTION_CANCEL -> {
-                syncPhysicalMouseButtons(
-                    if (event.actionMasked == MotionEvent.ACTION_CANCEL) 0 else event.buttonState
-                )
+            MotionEvent.ACTION_HOVER_ENTER,
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_HOVER_EXIT -> {
+                mouseButtonTracker.update(event.buttonState) { btn, pressed ->
+                    onPhysicalMouseButton(btn, pressed)
+                }
             }
         }
 
@@ -1944,20 +2020,6 @@ class FullScreenVirtualMouseSurfaceView(
             startVsyncLoopIfNeeded()
         }
         return true
-    }
-
-    private fun syncPhysicalMouseButtons(newButtonState: Int) {
-        val target = newButtonState and PHYSICAL_MOUSE_RELEVANT_MASK
-        val changed = target xor physicalMouseButtonsDownMask
-        if (changed == 0) return
-
-        for (btn in PHYSICAL_MOUSE_BUTTON_MASKS) {
-            if ((changed and btn) != 0) {
-                val pressed = (target and btn) != 0
-                onPhysicalMouseButton(btn, pressed)
-            }
-        }
-        physicalMouseButtonsDownMask = target
     }
 
     private fun startVsyncLoopIfNeeded() {
@@ -2137,7 +2199,7 @@ class FullScreenVirtualMouseSurfaceView(
         stopVsyncLoop()
         motionProcessor.reset()
         physicalMouseReader.reset()
-        physicalMouseButtonsDownMask = 0
+        mouseButtonTracker.releaseAll { btn, pressed -> onPhysicalMouseButton(btn, pressed) }
         isFingerDown = false
         activePointerId = MotionEvent.INVALID_POINTER_ID
         hasMoved = false
@@ -2149,19 +2211,7 @@ class FullScreenVirtualMouseSurfaceView(
         stopVsyncLoop()
         motionProcessor.reset()
         physicalMouseReader.reset()
-        physicalMouseButtonsDownMask = 0
-    }
-
-    companion object {
-        private const val PHYSICAL_MOUSE_RELEVANT_MASK =
-            MotionEvent.BUTTON_PRIMARY or
-                MotionEvent.BUTTON_SECONDARY or
-                MotionEvent.BUTTON_TERTIARY
-        private val PHYSICAL_MOUSE_BUTTON_MASKS = intArrayOf(
-            MotionEvent.BUTTON_PRIMARY,
-            MotionEvent.BUTTON_SECONDARY,
-            MotionEvent.BUTTON_TERTIARY
-        )
+        mouseButtonTracker.reset()
     }
 }
 
@@ -2368,6 +2418,20 @@ class PlayCursorModeToggleView(
             return consumeAllRawMouseEvents || handled
         }
         return false
+    }
+
+    var onMouseBackKey: ((pressed: Boolean) -> Unit)? = null
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (MouseButtonProtocol.isMouseBackKeyEvent(event)) {
+            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                onMouseBackKey?.invoke(true)
+            } else if (event.action == android.view.KeyEvent.ACTION_UP) {
+                onMouseBackKey?.invoke(false)
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun performClick(): Boolean {

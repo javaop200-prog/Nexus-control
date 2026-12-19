@@ -7,6 +7,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.MotionEvent
+import com.example.input.KeyEventMetadata
 import com.example.input.ShizukuBridge
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -50,6 +51,9 @@ class McCursorEngine(
 
     @Volatile
     private var activeButtonMask: Int = 0
+
+    @Volatile
+    private var leftTouchActive: Boolean = false
 
     @Volatile
     private var frameIntervalMs: Long = 16L
@@ -141,7 +145,17 @@ class McCursorEngine(
 
             pendingClickReleaseRunnables.remove(button)?.let { workerHandler.removeCallbacks(it) }
             val pressedOk = try {
-                shizukuBridge.mcMouseButton(button, pressed = true, x = targetX, y = targetY)
+                if (button == LEFT_BUTTON) {
+                    shizukuBridge.injectVirtualTouchDown(
+                        KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID,
+                        targetX,
+                        targetY
+                    ).also { ok ->
+                        if (ok) leftTouchActive = true
+                    }
+                } else {
+                    shizukuBridge.mcMouseButton(button, pressed = true, x = targetX, y = targetY)
+                }
             } catch (t: Throwable) {
                 Log.e(TAG, "MC clickPulse press failed", t)
                 false
@@ -158,7 +172,16 @@ class McCursorEngine(
                 pendingClickReleaseRunnables.remove(button)
                 if (released) return@Runnable
                 try {
-                    shizukuBridge.mcMouseButton(button, pressed = false, x = cursorX, y = cursorY)
+                    if (button == LEFT_BUTTON) {
+                        leftTouchActive = false
+                        shizukuBridge.injectVirtualTouchUp(
+                            KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID,
+                            cursorX,
+                            cursorY
+                        )
+                    } else {
+                        shizukuBridge.mcMouseButton(button, pressed = false, x = cursorX, y = cursorY)
+                    }
                 } catch (t: Throwable) {
                     Log.e(TAG, "MC clickPulse release failed", t)
                 }
@@ -169,7 +192,7 @@ class McCursorEngine(
                 }
             }
             pendingClickReleaseRunnables[button] = releaseRunnable
-            workerHandler.postDelayed(releaseRunnable, holdMs.coerceIn(16L, 250L))
+            workerHandler.postDelayed(releaseRunnable, holdMs.coerceIn(40L, 250L))
         }
     }
 
@@ -190,7 +213,26 @@ class McCursorEngine(
             }
 
             val ok = try {
-                shizukuBridge.mcMouseButton(button, pressed = pressed, x = targetX, y = targetY)
+                if (button == LEFT_BUTTON) {
+                    if (pressed) {
+                        shizukuBridge.injectVirtualTouchDown(
+                            KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID,
+                            targetX,
+                            targetY
+                        ).also { injected ->
+                            if (injected) leftTouchActive = true
+                        }
+                    } else {
+                        leftTouchActive = false
+                        shizukuBridge.injectVirtualTouchUp(
+                            KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID,
+                            targetX,
+                            targetY
+                        )
+                    }
+                } else {
+                    shizukuBridge.mcMouseButton(button, pressed = pressed, x = targetX, y = targetY)
+                }
             } catch (t: Throwable) {
                 Log.e(TAG, "MC setButton($button, $pressed) failed", t)
                 false
@@ -246,6 +288,7 @@ class McCursorEngine(
         workerHandler.removeCallbacks(flushMoveRunnable)
         workerHandler.post {
             cancelPendingClickReleases()
+            releaseLeftTouchIfHeld()
             try {
                 shizukuBridge.mcMouseReset()
             } catch (t: Throwable) {
@@ -269,6 +312,7 @@ class McCursorEngine(
         val posted = workerHandler.post {
             try {
                 cancelPendingClickReleases()
+                releaseLeftTouchIfHeld()
                 try {
                     shizukuBridge.mcMouseReset()
                 } catch (t: Throwable) {
@@ -281,6 +325,21 @@ class McCursorEngine(
         }
         if (posted) {
             runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }
+        }
+    }
+
+    private fun releaseLeftTouchIfHeld() {
+        if (leftTouchActive) {
+            leftTouchActive = false
+            try {
+                shizukuBridge.injectVirtualTouchUp(
+                    KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID,
+                    cursorX,
+                    cursorY
+                )
+            } catch (t: Throwable) {
+                Log.e(TAG, "MC left touch release failed", t)
+            }
         }
     }
 
@@ -322,10 +381,22 @@ class McCursorEngine(
             }
         }
         if (shouldSend && !released) {
-            try {
-                shizukuBridge.mcMouseMove(x, y, dx, dy)
-            } catch (t: Throwable) {
-                Log.e(TAG, "MC move failed", t)
+            if (leftTouchActive) {
+                try {
+                    shizukuBridge.injectVirtualTouchMove(
+                        KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID,
+                        x,
+                        y
+                    )
+                } catch (t: Throwable) {
+                    Log.e(TAG, "MC left touch drag move failed", t)
+                }
+            } else {
+                try {
+                    shizukuBridge.mcMouseMove(x, y, dx, dy)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "MC move failed", t)
+                }
             }
         }
     }

@@ -242,16 +242,22 @@ internal fun PermissionChecklistSection(
             }
         }
 
+        val a11ySubtitle = when {
+            uiState.accessibilityConnected -> "Enabled — gesture & back fallback active"
+            uiState.permissions.accessibilityEnabledInSettings -> "Enabled in Settings but disconnected — toggle off/on after update"
+            else -> "Optional fallback when Shizuku is unavailable"
+        }
+        val a11yAction = when {
+            uiState.accessibilityConnected -> "Enabled"
+            uiState.permissions.accessibilityEnabledInSettings -> "Reconnect"
+            else -> "Enable"
+        }
         ChecklistItemRow(
             icon = Icons.Filled.AccessibilityNew,
             title = "Accessibility Service Fallback",
-            subtitle = if (uiState.accessibilityConnected) {
-                "Enabled — gesture & back fallback active"
-            } else {
-                "Optional fallback when Shizuku is unavailable"
-            },
+            subtitle = a11ySubtitle,
             ready = uiState.accessibilityConnected,
-            actionLabel = if (uiState.accessibilityConnected) "Enabled" else "Enable",
+            actionLabel = a11yAction,
             tag = "perm_accessibility_row",
             onClick = onOpenAccessibilitySettings
         )

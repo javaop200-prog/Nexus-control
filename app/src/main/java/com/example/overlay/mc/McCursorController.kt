@@ -5,11 +5,13 @@ import android.graphics.Point
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.util.Log
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import com.example.input.ShizukuBridge
+import com.example.util.PermissionGuards
 
 /**
  * Self-contained lifecycle and window coordinator for the rebuilt Mode C (MC) authentic virtual
@@ -71,6 +73,50 @@ class McCursorController(
         }
     )
 
+    fun preAttachTouchSurfaceHidden() {
+        if (isDestroyed) return
+        runOnMain {
+            if (isDestroyed || !PermissionGuards.safeCanDrawOverlays(context)) return@runOnMain
+            ensureTouchSurfaceAttachedOnMain(initiallyVisible = isActive)
+            if (!isActive) {
+                try {
+                    touchSurfaceView?.visibility = View.GONE
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Failed hiding pre-attached MC touch surface", t)
+                }
+                setTouchSurfacePassThroughOnMain(true)
+            }
+        }
+    }
+
+    fun preAttachCursorOverlayHidden(screenWidth: Int, screenHeight: Int) {
+        if (isDestroyed) return
+        runOnMain {
+            if (isDestroyed || !PermissionGuards.safeCanDrawOverlays(context)) return@runOnMain
+            val (resolvedW, resolvedH) = resolveScreenBoundsPx(screenWidth, screenHeight)
+            screenWidthPx = resolvedW
+            screenHeightPx = resolvedH
+            engine.setScreenBounds(screenWidthPx, screenHeightPx)
+            ensureCursorViewAttachedOnMain(initiallyVisible = isActive)
+            try {
+                cursorView?.reposition(engine.cursorX, engine.cursorY)
+                if (!isActive) {
+                    cursorView?.visibility = View.GONE
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed preparing pre-attached MC cursor overlay", t)
+            }
+        }
+    }
+
+    fun ensureCursorViewOnTop() {
+        if (isDestroyed) return
+        runOnMain {
+            if (isDestroyed || !PermissionGuards.safeCanDrawOverlays(context)) return@runOnMain
+            ensureCursorViewOnTopOnMain()
+        }
+    }
+
     fun activate(
         screenWidth: Int,
         screenHeight: Int,
@@ -86,6 +132,10 @@ class McCursorController(
         if (isDestroyed) return
         runOnMain {
             if (isDestroyed) return@runOnMain
+            if (!PermissionGuards.safeCanDrawOverlays(context)) {
+                Log.w(TAG, "Cannot activate MC cursor: SYSTEM_ALERT_WINDOW permission not granted")
+                return@runOnMain
+            }
             val (resolvedW, resolvedH) = resolveScreenBoundsPx(screenWidth, screenHeight)
             screenWidthPx = resolvedW
             screenHeightPx = resolvedH
@@ -98,30 +148,42 @@ class McCursorController(
             engine.setScreenBounds(screenWidthPx, screenHeightPx)
             engine.setFrameIntervalMs(frameIntervalMs)
 
-            val startX = initialX ?: if (isActive) engine.cursorX else screenWidthPx * 0.5f
-            val startY = initialY ?: if (isActive) engine.cursorY else screenHeightPx * 0.5f
+            val wasActive = isActive
+            val startX = when {
+                !wasActive -> screenWidthPx * 0.5f
+                initialX != null && initialX.isFinite() -> initialX
+                else -> engine.cursorX
+            }
+            val startY = when {
+                !wasActive -> screenHeightPx * 0.5f
+                initialY != null && initialY.isFinite() -> initialY
+                else -> engine.cursorY
+            }
             engine.syncCursorPosition(startX, startY)
 
-            val surfaceNewlyAdded = ensureTouchSurfaceAttachedOnMain()
-            ensureCursorViewAttachedOnMain()
+            val surfaceNewlyAdded = ensureTouchSurfaceAttachedOnMain(initiallyVisible = true)
+            val cursorNewlyAdded = ensureCursorViewAttachedOnMain(initiallyVisible = true)
             applySettingsToViewsOnMain()
 
             try {
                 touchSurfaceView?.visibility = View.VISIBLE
                 cursorView?.visibility = View.VISIBLE
                 cursorView?.reposition(engine.cursorX, engine.cursorY)
+                cursorView?.invalidate()
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed updating MC cursor view visibility/position on activate", t)
             }
             setTouchSurfacePassThroughOnMain(false)
 
-            if (!isActive) {
+            if (!wasActive) {
                 isActive = true
                 if (surfaceNewlyAdded) {
                     onRaiseOverlayControlsAboveTouchLayer()
                 }
-                ensureCursorViewOnTopOnMain()
-                // Send initial hover anchor so games immediately detect the authentic cursor position.
+                if (cursorNewlyAdded || surfaceNewlyAdded) {
+                    ensureCursorViewOnTopOnMain()
+                }
+                // Send initial hover anchor so games immediately detect the cursor position.
                 engine.queueMove(engine.cursorX, engine.cursorY, 0f, 0f)
             } else if (surfaceNewlyAdded) {
                 onRaiseOverlayControlsAboveTouchLayer()
@@ -222,7 +284,8 @@ class McCursorController(
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed resetting MC touch surface on deactivate", t)
             }
-            engine.resetAndAwait(140L)
+            engine.resetAsync()
+            // Keep overlay views attached and toggle visibility ONLY to eliminate mode-switch flicker.
             try {
                 cursorView?.setActiveButtons(0)
                 cursorView?.visibility = View.GONE
@@ -230,7 +293,7 @@ class McCursorController(
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed hiding MC cursor views on deactivate", t)
             }
-            detachViewsOnMain()
+            setTouchSurfacePassThroughOnMain(true)
         }
     }
 
@@ -364,21 +427,28 @@ class McCursorController(
         }
     }
 
-    private fun ensureTouchSurfaceAttachedOnMain(): Boolean {
+    private fun ensureTouchSurfaceAttachedOnMain(initiallyVisible: Boolean = true): Boolean {
         val existing = touchSurfaceView
         if (existing != null && existing.isAttachedToWindow) return false
         if (existing != null) {
             touchSurfaceView = null
         }
+        if (!PermissionGuards.safeCanDrawOverlays(context)) {
+            Log.w(TAG, "Skipping MC touch surface addView: overlay permission missing")
+            return false
+        }
+        val passThrough = !initiallyVisible
         val surface = McTouchInputSurfaceView(
             context = context,
             onMoveDelta = { dx, dy -> handleMoveDelta(dx, dy) },
             onClickTap = { btn -> engine.clickPulse(btn) },
             onHoldButton = { btn, pressed -> engine.setButton(btn, pressed) },
             onScroll = { vScroll -> engine.scroll(vScroll) }
-        )
-        val params = McTouchInputSurfaceView.buildWindowParams(passThrough = false)
-        touchSurfacePassThrough = false
+        ).apply {
+            visibility = if (initiallyVisible) View.VISIBLE else View.GONE
+        }
+        val params = McTouchInputSurfaceView.buildWindowParams(passThrough = passThrough)
+        touchSurfacePassThrough = passThrough
         return try {
             windowManager.addView(surface, params)
             touchSurfaceView = surface
@@ -389,30 +459,38 @@ class McCursorController(
         }
     }
 
-    private fun ensureCursorViewAttachedOnMain() {
+    private fun ensureCursorViewAttachedOnMain(initiallyVisible: Boolean = true): Boolean {
         val existing = cursorView
-        if (existing != null && existing.isAttachedToWindow) return
+        if (existing != null && existing.isAttachedToWindow) return false
         if (existing != null) {
             cursorView = null
         }
-        try {
+        if (!PermissionGuards.safeCanDrawOverlays(context)) {
+            Log.w(TAG, "Skipping MC cursor overlay addView: overlay permission missing")
+            return false
+        }
+        return try {
             val cursor = McCursorOverlayView(context).apply {
                 applySizeDp(cursorSizeDp)
+                visibility = if (initiallyVisible) View.VISIBLE else View.GONE
             }
             val params = McCursorOverlayView.buildWindowParams(cursor.currentBoxSizePx())
             windowManager.addView(cursor, params)
             cursorView = cursor
+            true
         } catch (t: Throwable) {
             Log.e(TAG, "Failed attaching MC cursor overlay view", t)
+            false
         }
     }
 
     private fun ensureCursorViewOnTopOnMain() {
         val cursor = cursorView ?: return
         val params = cursor.layoutParams as? WindowManager.LayoutParams ?: return
+        if (!PermissionGuards.safeCanDrawOverlays(context)) return
         try {
             if (cursor.isAttachedToWindow) {
-                windowManager.removeView(cursor)
+                windowManager.removeViewImmediate(cursor)
             }
             windowManager.addView(cursor, params)
         } catch (t: Throwable) {

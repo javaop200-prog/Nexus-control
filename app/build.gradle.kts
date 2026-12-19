@@ -14,12 +14,14 @@ android {
 
   defaultConfig {
     val baseVersionCode = 1
-    val baseVersionName = "1.0"
+    val baseVersionName = "1.0.0"
     val appVersionCode = providers.gradleProperty("versionCode")
-      .map { it.toIntOrNull()?.coerceAtLeast(1) ?: baseVersionCode }
+      .orElse(providers.environmentVariable("VERSION_CODE"))
+      .map { it.trim().toIntOrNull()?.coerceAtLeast(1) ?: baseVersionCode }
       .orElse(baseVersionCode)
       .get()
     val appVersionName = providers.gradleProperty("versionName")
+      .orElse(providers.environmentVariable("VERSION_NAME"))
       .map { it.trim().ifEmpty { baseVersionName } }
       .orElse(baseVersionName)
       .get()
