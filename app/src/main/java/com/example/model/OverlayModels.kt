@@ -98,7 +98,7 @@ data class OverlayControl(
     val keyCode: Int = KeyEvent.KEYCODE_SPACE,
     val extraKeyCodes: List<Int> = emptyList(),
     val macroSlots: List<MacroSlot> = emptyList(),
-    val macroExecutionMode: MacroExecutionMode = MacroExecutionMode.SIMULTANEOUS,
+    val macroExecutionMode: MacroExecutionMode = MacroExecutionMode.SEQUENTIAL,
     val simultaneousMode: Boolean? = null,
     val macroDelayMs: Int = 0,
     val xExpression: String = "120",
@@ -134,7 +134,7 @@ data class OverlayControl(
 
     /**
      * Resolves the active macro key-mapping slots for this control, strictly capped at
-     * [MAX_MACRO_SLOTS] (4) slots with delays clamped to 0..[MAX_MACRO_DELAY_MS] (500ms).
+     * [MAX_MACRO_SLOTS] (10) slots with delays clamped to 0..[MAX_MACRO_DELAY_MS] (500ms).
      * When [isSimultaneousMode] is true, all delays resolve to `0ms`.
      * When sequential, slots without [MacroSlot.useCustomDelay] inherit [macroDelayMs]
      * (falling back to any non-zero slot delay on legacy profiles).
@@ -171,7 +171,7 @@ data class OverlayControl(
         type == ControlType.MACRO || macroSlots.size > 1 || extraKeyCodes.isNotEmpty()
 
     companion object {
-        const val MAX_MACRO_SLOTS = 4
+        const val MAX_MACRO_SLOTS = 10
         const val MAX_MACRO_DELAY_MS = 500
     }
 }

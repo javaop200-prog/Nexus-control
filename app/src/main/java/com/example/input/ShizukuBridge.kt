@@ -117,11 +117,19 @@ class ShizukuBridge(private val context: Context) {
     private var cameraPointerActive: Boolean = false
     private var activeMouseButtons: Int = 0
     private var streamDownTime: Long = 0L
+    private var lastMouseEventTime: Long = 0L
     private var camX: Float = 640f
     private var camY: Float = 360f
     private var clickX: Float = 640f
     private var clickY: Float = 360f
     private var hasBinderHoveredOnce: Boolean = false
+
+    private fun nextMouseEventTime(floorTime: Long = 0L): Long {
+        val now = SystemClock.uptimeMillis()
+        val next = maxOf(now, floorTime, lastMouseEventTime + 1L)
+        lastMouseEventTime = next
+        return next
+    }
     @Volatile
     var isMbMouseCameraDragActive: Boolean = false
         private set
@@ -1561,48 +1569,36 @@ class ShizukuBridge(private val context: Context) {
                                 true
                             }
                         } else {
-                            streamDownTime = now
-                            val needsHoverSync = !hasBinderHoveredOnce ||
-                                kotlin.math.abs(safeX - camX) > 1.5f ||
-                                kotlin.math.abs(safeY - camY) > 1.5f
-                            if (!hasBinderHoveredOnce) {
-                                dispatchBinderSinglePointerLocked(
-                                    binderInj, CAMERA_POINTER_ID, MotionEvent.ACTION_HOVER_ENTER, 0, 0,
-                                    safeX, safeY, now, now, 0f, pressure = 0f
-                                )
-                            }
-                            if (needsHoverSync) {
-                                dispatchBinderSinglePointerLocked(
-                                    binderInj, CAMERA_POINTER_ID, MotionEvent.ACTION_HOVER_MOVE, 0, 0,
-                                    safeX, safeY, now, now, 0f, pressure = 0f
-                                )
-                            }
-                            camX = safeX
-                            camY = safeY
-                            if (hasBinderHoveredOnce) {
-                                dispatchBinderSinglePointerLocked(
-                                    binderInj, CAMERA_POINTER_ID, MotionEvent.ACTION_HOVER_EXIT, 0, 0,
-                                    safeX, safeY, now, now, 0f, pressure = 0f
-                                )
-                            }
+                            val hoverTime = nextMouseEventTime(now)
+                            dispatchBinderSinglePointerLocked(
+                                binderInj, CLICK_POINTER_ID, MotionEvent.ACTION_HOVER_MOVE, 0, 0,
+                                clickX, clickY, hoverTime, hoverTime, 0f, pressure = 0f
+                            )
+                            camX = clickX
+                            camY = clickY
                             hasBinderHoveredOnce = true
+
+                            val downTime = nextMouseEventTime(hoverTime + 1L)
+                            streamDownTime = downTime
                             val d = dispatchBinderSinglePointerLocked(
                                 binderInj, CLICK_POINTER_ID, MotionEvent.ACTION_DOWN, next, 0,
-                                clickX, clickY, streamDownTime, now, 0f, pressure = 1f
+                                clickX, clickY, streamDownTime, downTime, 0f, pressure = 1f
                             )
+                            val pressTime = nextMouseEventTime(downTime + 1L)
                             val p = if (d) {
                                 dispatchBinderSinglePointerLocked(
                                     binderInj, CLICK_POINTER_ID, MotionEvent.ACTION_BUTTON_PRESS, next, button,
-                                    clickX, clickY, streamDownTime, now, 0f, pressure = 1f
+                                    clickX, clickY, streamDownTime, pressTime, 0f, pressure = 1f
                                 )
                             } else {
                                 false
                             }
                             if (!d || !p) {
                                 if (d) {
+                                    val abortTime = nextMouseEventTime(pressTime + 1L)
                                     dispatchBinderSinglePointerLocked(
                                         binderInj, CLICK_POINTER_ID, MotionEvent.ACTION_UP, 0, 0,
-                                        clickX, clickY, streamDownTime, now, 0f, pressure = 0f
+                                        clickX, clickY, streamDownTime, abortTime, 0f, pressure = 0f
                                     )
                                 }
                                 activeMouseButtons = 0
@@ -1643,20 +1639,24 @@ class ShizukuBridge(private val context: Context) {
                             r
                         }
                     } else {
-                        val relEvTime = maxOf(now, dt + 1L)
+                        val relEvTime = nextMouseEventTime(dt + 1L)
                         val r = dispatchBinderSinglePointerLocked(
                             binderInj, CLICK_POINTER_ID, MotionEvent.ACTION_BUTTON_RELEASE, next, button,
                             clickX, clickY, dt, relEvTime, 0f, pressure = if (next != 0) 1f else 0f
                         )
                         if (next == 0) {
+                            val upEvTime = nextMouseEventTime(relEvTime + 1L)
                             val u = dispatchBinderSinglePointerLocked(
                                 binderInj, CLICK_POINTER_ID, MotionEvent.ACTION_UP, 0, 0,
-                                clickX, clickY, dt, relEvTime, 0f, pressure = 0f
+                                clickX, clickY, dt, upEvTime, 0f, pressure = 0f
                             )
+                            val hoverEvTime = nextMouseEventTime(upEvTime + 1L)
                             dispatchBinderSinglePointerLocked(
-                                binderInj, CAMERA_POINTER_ID, MotionEvent.ACTION_HOVER_ENTER, 0, 0,
-                                clickX, clickY, relEvTime, relEvTime, 0f, pressure = 0f
+                                binderInj, CLICK_POINTER_ID, MotionEvent.ACTION_HOVER_MOVE, 0, 0,
+                                clickX, clickY, hoverEvTime, hoverEvTime, 0f, pressure = 0f
                             )
+                            camX = clickX
+                            camY = clickY
                             streamDownTime = 0L
                             hasBinderHoveredOnce = true
                             r || u
@@ -1751,6 +1751,7 @@ class ShizukuBridge(private val context: Context) {
                     clickY = safeY.coerceAtLeast(0f)
                     camX = clickX
                     camY = clickY
+                    val moveEvTime = nextMouseEventTime(dt + 1L)
                     dispatchBinderSinglePointerLocked(
                         injector = binderInj,
                         pointerId = CLICK_POINTER_ID,
@@ -1760,7 +1761,7 @@ class ShizukuBridge(private val context: Context) {
                         x = clickX,
                         y = clickY,
                         downTime = dt,
-                        eventTime = now,
+                        eventTime = moveEvTime,
                         vScroll = 0f,
                         relX = dx,
                         relY = dy,

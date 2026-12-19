@@ -661,7 +661,13 @@ fun ControlPropertiesModal(
                                         0 -> MouseKeyCodes.MOUSE_RMB
                                         1 -> MouseKeyCodes.MOUSE_LMB
                                         2 -> KeyEvent.KEYCODE_SHIFT_LEFT
-                                        else -> KeyEvent.KEYCODE_SPACE
+                                        3 -> KeyEvent.KEYCODE_SPACE
+                                        4 -> KeyEvent.KEYCODE_E
+                                        5 -> KeyEvent.KEYCODE_Q
+                                        6 -> KeyEvent.KEYCODE_F
+                                        7 -> KeyEvent.KEYCODE_R
+                                        8 -> KeyEvent.KEYCODE_1
+                                        else -> KeyEvent.KEYCODE_2
                                     }
                                     val inheritedDelay = if (simultaneousMode) 0 else macroDelayMs
                                     macroSlots = (macroSlots + MacroSlot(keyCode = defaultCode, delayMs = inheritedDelay, useCustomDelay = false))
@@ -1235,7 +1241,7 @@ private fun MacroSlotsEditorSection(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Header + strict X / 4 slot counter
+            // Header + strict X / 10 slot counter
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1418,10 +1424,10 @@ private fun MacroSlotsEditorSection(
                 }
             }
 
-            // Individual slots (strictly Slot 1..Slot 4)
+            // Individual slots (Slot 1..Slot 10, scrolls smoothly inside modal)
             slots.forEachIndexed { index, slot ->
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    // Per-slot optional delay override (0ms–500ms in 1ms steps) in Sequential mode for Slot 2..4
+                    // Per-slot optional delay override (0ms–500ms in 1ms steps) in Sequential mode for Slot 2..10
                     if (!simultaneousMode && index > 0) {
                         val slotDelayMs = if (slot.useCustomDelay) slot.delayMs else effectiveDisplayedDelayMs
                         Column(
@@ -1585,7 +1591,7 @@ private fun MacroSlotsEditorSection(
                 }
             }
 
-            // Strictly disabled once 4 slots are filled
+            // Disabled once MAX_MACRO_SLOTS (10) slots are filled
             OutlinedButton(
                 onClick = onAddSlot,
                 enabled = !isAtLimit,
@@ -1610,7 +1616,7 @@ private fun MacroSlotsEditorSection(
                 Spacer(Modifier.width(6.dp))
                 Text(
                     text = if (isAtLimit) {
-                        "Maximum 4 Slots Reached (4/4)"
+                        "Maximum ${OverlayControl.MAX_MACRO_SLOTS} Slots Reached (${OverlayControl.MAX_MACRO_SLOTS}/${OverlayControl.MAX_MACRO_SLOTS})"
                     } else {
                         "+ Add Slot (${slots.size}/${OverlayControl.MAX_MACRO_SLOTS})"
                     },

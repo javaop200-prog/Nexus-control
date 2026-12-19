@@ -8,6 +8,8 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.Choreographer
 import android.view.InputDevice
@@ -605,7 +607,7 @@ class PlayControlButtonView(
                 inputDispatcher.releaseMacro(
                     controlId = target.controlId,
                     sourceTag = sourceTag,
-                    forceCancel = isToggleAction
+                    forceCancel = isToggleAction && target.macroExecutionMode == MacroExecutionMode.SIMULTANEOUS
                 )
             }
         } else {
@@ -676,13 +678,22 @@ class PlayControlButtonView(
                 downRawY = event.rawY
                 hasEnteredSwipeChain = false
                 if (control.isToggle) {
-                    isToggledOn = !isToggledOn
-                    springPressAnimator.setPressed(true)
-                    triggerTarget(
-                        target = selfSwipeTarget,
-                        pressed = isToggledOn,
-                        sourceTag = "Toggle:${control.name}"
-                    )
+                    if (isMacroControl && selfSwipeTarget.macroExecutionMode == MacroExecutionMode.SEQUENTIAL) {
+                        springPressAnimator.setPressed(true)
+                        triggerTarget(
+                            target = selfSwipeTarget,
+                            pressed = true,
+                            sourceTag = "MacroTap:${control.name}"
+                        )
+                    } else {
+                        isToggledOn = !isToggledOn
+                        springPressAnimator.setPressed(true)
+                        triggerTarget(
+                            target = selfSwipeTarget,
+                            pressed = isToggledOn,
+                            sourceTag = "Toggle:${control.name}"
+                        )
+                    }
                 } else if (!isPressedLocally) {
                     isPressedLocally = true
                     syncSpringScale()
@@ -1902,6 +1913,120 @@ class VirtualMousePointerOverlay(
  *   finger presses LB, RB, WASD, or macros simultaneously without jumps or freezes.
  * - Supports quick single-tap click in Visible Cursor Mode and Touch-Drag Mode (MB) without phantom drags.
  */
+/**
+ * Pure, unit-testable state machine disambiguating:
+ * - 1-finger quick tap -> Right-Click (`BUTTON_SECONDARY`, 45ms pulse)
+ * - 1-finger hold/drag past 50ms (when [enableRightClickHold] is true, e.g., M-B Blox Fruits) ->
+ *   holds `BUTTON_SECONDARY` with `ACTION_MOVE` until all fingers lift
+ * - 2-finger tap/hold within 50ms -> cancels pending Right-Click, marks [isTwoFingerGesture] = true,
+ *   and fires Left-Click (`BUTTON_PRIMARY`), ignoring remaining finger lifts until final `ACTION_UP`/`CANCEL`.
+ * - Early movement past tap slop before 50ms -> cancels pending Right-Click for clean cursor/camera drag.
+ */
+internal class VirtualCursorTapDisambiguator {
+    enum class UpOutcome {
+        NONE,
+        RELEASE_LEFT_CLICK,
+        RELEASE_RIGHT_CLICK,
+        RIGHT_CLICK_TAP
+    }
+
+    var isTwoFingerGesture: Boolean = false
+        private set
+    var pendingRightClickCommit: Boolean = false
+        private set
+    var rightClickHoldActive: Boolean = false
+        private set
+    var leftClickHoldActive: Boolean = false
+        private set
+    var exceededTapSlop: Boolean = false
+        private set
+
+    fun onFirstFingerDown() {
+        reset()
+        pendingRightClickCommit = true
+    }
+
+    /**
+     * Returns `true` when the 2nd finger cancels the pending Right-Click and starts Left-Click.
+     */
+    fun onPointerDown(pointerCount: Int): Boolean {
+        if (pointerCount >= 2 &&
+            pendingRightClickCommit &&
+            !isTwoFingerGesture &&
+            !exceededTapSlop &&
+            !rightClickHoldActive
+        ) {
+            pendingRightClickCommit = false
+            isTwoFingerGesture = true
+            leftClickHoldActive = true
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Called when the 50ms disambiguation timer expires without a 2nd finger or slop movement.
+     * Returns `true` when a held Right-Click (`BUTTON_SECONDARY`) should start immediately.
+     */
+    fun onDisambiguationTimeout(enableRightClickHold: Boolean): Boolean {
+        if (!pendingRightClickCommit || isTwoFingerGesture || exceededTapSlop) {
+            pendingRightClickCommit = false
+            return false
+        }
+        pendingRightClickCommit = false
+        if (enableRightClickHold) {
+            rightClickHoldActive = true
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Returns `true` when this movement just crossed tap slop and cancelled any pending Right-Click.
+     */
+    fun onExceededTapSlop(): Boolean {
+        if (exceededTapSlop) return false
+        exceededTapSlop = true
+        val cancelled = pendingRightClickCommit
+        pendingRightClickCommit = false
+        return cancelled
+    }
+
+    /**
+     * Returns `true` when lifting a secondary/remaining pointer should be ignored because a
+     * 2-finger Left-Click gesture is currently active.
+     */
+    fun shouldIgnorePointerUp(): Boolean = isTwoFingerGesture
+
+    fun onFinalUpOrCancel(isCleanUp: Boolean, allowTapClick: Boolean, elapsedMs: Long): UpOutcome {
+        val outcome = when {
+            isTwoFingerGesture -> {
+                if (leftClickHoldActive) UpOutcome.RELEASE_LEFT_CLICK else UpOutcome.NONE
+            }
+            rightClickHoldActive -> UpOutcome.RELEASE_RIGHT_CLICK
+            isCleanUp && allowTapClick && !exceededTapSlop && elapsedMs <= QUICK_TAP_MAX_MS -> {
+                UpOutcome.RIGHT_CLICK_TAP
+            }
+            else -> UpOutcome.NONE
+        }
+        reset()
+        return outcome
+    }
+
+    fun reset() {
+        isTwoFingerGesture = false
+        pendingRightClickCommit = false
+        rightClickHoldActive = false
+        leftClickHoldActive = false
+        exceededTapSlop = false
+    }
+
+    companion object {
+        const val DISAMBIGUATION_WINDOW_MS = 50L
+        const val QUICK_TAP_MAX_MS = 450L
+    }
+}
+
 @SuppressLint("ViewConstructor")
 class FullScreenVirtualMouseSurfaceView(
     context: Context,
@@ -1909,6 +2034,10 @@ class FullScreenVirtualMouseSurfaceView(
     private val onDragFinished: (wasMoved: Boolean) -> Unit,
     private val onDragStarted: () -> Unit = {},
     private val onSingleTapClick: () -> Unit = {},
+    private val onRightClickTap: () -> Unit = onSingleTapClick,
+    private val onRightClickHoldChanged: (pressed: Boolean) -> Unit = {},
+    private val onRightClickDragDelta: (dxPx: Float, dyPx: Float) -> Unit = { _, _ -> },
+    private val onLeftClickHoldChanged: (pressed: Boolean) -> Unit = {},
     private val onPhysicalMouseScroll: (vScroll: Float) -> Unit = {},
     private val onPhysicalMouseButton: (buttonMask: Int, pressed: Boolean) -> Unit = { _, _ -> },
     private val onHoverCursorDelta: (dxPx: Float, dyPx: Float) -> Unit = { _, _ -> }
@@ -1945,6 +2074,8 @@ class FullScreenVirtualMouseSurfaceView(
     private val motionProcessor = CameraMotionProcessor(density)
     private val physicalMouseReader = PhysicalMouseDeltaReader()
     private val choreographer: Choreographer = Choreographer.getInstance()
+    private val gestureHandler = Handler(Looper.getMainLooper())
+    private val tapDisambiguator = VirtualCursorTapDisambiguator()
     private val frameDeltaBuf = FloatArray(2)
     private var vsyncRunning = false
 
@@ -1959,6 +2090,12 @@ class FullScreenVirtualMouseSurfaceView(
     private var hasMoved = false
     private var exceededTapSlop = false
     private var startedDrag = false
+    private val rightClickCommitRunnable = Runnable {
+        if (!isFingerDown || (!isTouchDragMode && !isVisibleCursorMode)) return@Runnable
+        if (tapDisambiguator.onDisambiguationTimeout(enableRightClickHold = isTouchDragMode)) {
+            onRightClickHoldChanged(true)
+        }
+    }
 
     private val vsyncCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
@@ -1988,10 +2125,12 @@ class FullScreenVirtualMouseSurfaceView(
     }
 
     override fun onDetachedFromWindow() {
+        gestureHandler.removeCallbacks(rightClickCommitRunnable)
         stopVsyncLoop()
         motionProcessor.reset()
         physicalMouseReader.reset()
         physicalMouseButtonsDownMask = 0
+        tapDisambiguator.reset()
         super.onDetachedFromWindow()
     }
 
@@ -2104,6 +2243,7 @@ class FullScreenVirtualMouseSurfaceView(
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                gestureHandler.removeCallbacks(rightClickCommitRunnable)
                 isFingerDown = true
                 activePointerId = event.getPointerId(0)
                 downX = event.getX(0)
@@ -2115,22 +2255,39 @@ class FullScreenVirtualMouseSurfaceView(
                 hasMoved = false
                 exceededTapSlop = false
                 motionProcessor.reset()
-                if (!isTouchDragMode) {
+                if (isTouchDragMode || isVisibleCursorMode) {
+                    // Defer shrinking the full-screen overlay until movement exceeds tap slop so
+                    // 2-finger taps are ALWAYS captured cleanly without leaking touches into Roblox.
+                    startedDrag = false
+                    tapDisambiguator.onFirstFingerDown()
+                    gestureHandler.postDelayed(
+                        rightClickCommitRunnable,
+                        VirtualCursorTapDisambiguator.DISAMBIGUATION_WINDOW_MS
+                    )
+                } else {
+                    // Mode A (Native Mouse / Minecraft): UNTOUCHED
                     startedDrag = true
                     onDragStarted()
-                } else {
-                    // In Mode B (MB), defer virtual drag activation until finger exceeds tap slop
-                    // so quick taps never leak phantom camera drags into Roblox.
-                    startedDrag = false
+                    startVsyncLoopIfNeeded()
                 }
-                startVsyncLoopIfNeeded()
                 return true
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 isFingerDown = true
-                // Keep activePointerId locked on the camera-dragging finger so a second finger
-                // never resets coordinates or stutters the camera.
+                if (isTouchDragMode || isVisibleCursorMode) {
+                    if (tapDisambiguator.onPointerDown(event.pointerCount)) {
+                        gestureHandler.removeCallbacks(rightClickCommitRunnable)
+                        stopVsyncLoop()
+                        motionProcessor.reset()
+                        onLeftClickHoldChanged(true)
+                        return true
+                    }
+                    if (tapDisambiguator.isTwoFingerGesture) {
+                        return true
+                    }
+                }
+                // Keep activePointerId locked on the primary finger without resetting or stuttering
                 if (activePointerId == MotionEvent.INVALID_POINTER_ID) {
                     val idx = event.actionIndex
                     activePointerId = event.getPointerId(idx)
@@ -2144,6 +2301,9 @@ class FullScreenVirtualMouseSurfaceView(
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (tapDisambiguator.isTwoFingerGesture) {
+                    return true
+                }
                 var pIdx = event.findPointerIndex(activePointerId)
                 if (pIdx < 0) {
                     if (event.pointerCount <= 0) return true
@@ -2157,8 +2317,23 @@ class FullScreenVirtualMouseSurfaceView(
                     return true
                 }
 
+                if (tapDisambiguator.rightClickHoldActive) {
+                    val curX = event.getX(pIdx)
+                    val curY = event.getY(pIdx)
+                    val dx = curX - lastX
+                    val dy = curY - lastY
+                    lastX = curX
+                    lastY = curY
+                    lastSampleTimeMs = event.eventTime
+                    if (dx != 0f || dy != 0f) {
+                        onRightClickDragDelta(dx, dy)
+                    }
+                    return true
+                }
+
                 val visibleMode = isVisibleCursorMode
                 val touchDragMode = isTouchDragMode
+                val tapMode = visibleMode || touchDragMode
                 val accelOn = accelerationEnabled
                 val accelStrength = accelerationStrength
                 val smoothing = cameraSmoothing
@@ -2176,12 +2351,15 @@ class FullScreenVirtualMouseSurfaceView(
                         hypot((hx - downX).toDouble(), (hy - downY).toDouble()).toFloat() > tapSlopPx
                     ) {
                         exceededTapSlop = true
-                        if (touchDragMode && !startedDrag) {
+                        if (tapDisambiguator.onExceededTapSlop()) {
+                            gestureHandler.removeCallbacks(rightClickCommitRunnable)
+                        }
+                        if (tapMode && !startedDrag) {
                             startedDrag = true
                             onDragStarted()
                         }
                     }
-                    if ((!touchDragMode || exceededTapSlop) && (dx != 0f || dy != 0f)) {
+                    if ((!tapMode || exceededTapSlop) && (dx != 0f || dy != 0f)) {
                         motionProcessor.pushSample(
                             rawDxPx = dx,
                             rawDyPx = dy,
@@ -2207,12 +2385,15 @@ class FullScreenVirtualMouseSurfaceView(
                     hypot((curX - downX).toDouble(), (curY - downY).toDouble()).toFloat() > tapSlopPx
                 ) {
                     exceededTapSlop = true
-                    if (touchDragMode && !startedDrag) {
+                    if (tapDisambiguator.onExceededTapSlop()) {
+                        gestureHandler.removeCallbacks(rightClickCommitRunnable)
+                    }
+                    if (tapMode && !startedDrag) {
                         startedDrag = true
                         onDragStarted()
                     }
                 }
-                if ((!touchDragMode || exceededTapSlop) && (dx != 0f || dy != 0f)) {
+                if ((!tapMode || exceededTapSlop) && (dx != 0f || dy != 0f)) {
                     motionProcessor.pushSample(
                         rawDxPx = dx,
                         rawDyPx = dy,
@@ -2231,6 +2412,10 @@ class FullScreenVirtualMouseSurfaceView(
             }
 
             MotionEvent.ACTION_POINTER_UP -> {
+                if (tapDisambiguator.shouldIgnorePointerUp()) {
+                    // Ignore lifting fingers during a 2-finger Left-Click so we NEVER emit a stray Right-Click.
+                    return true
+                }
                 val liftedIdx = event.actionIndex
                 val liftedId = event.getPointerId(liftedIdx)
                 if (liftedId == activePointerId) {
@@ -2256,36 +2441,55 @@ class FullScreenVirtualMouseSurfaceView(
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                gestureHandler.removeCallbacks(rightClickCommitRunnable)
                 val isCleanUp = event.actionMasked == MotionEvent.ACTION_UP
-                val wasQuickTap = isCleanUp &&
-                    (isVisibleCursorMode || isTouchDragMode) &&
-                    !exceededTapSlop &&
-                    (SystemClock.uptimeMillis() - downUptimeMs <= 260L)
+                val elapsedMs = SystemClock.uptimeMillis() - downUptimeMs
+                val tapMode = isVisibleCursorMode || isTouchDragMode
 
-                if (!wasQuickTap &&
-                    (!isTouchDragMode || startedDrag) &&
-                    motionProcessor.flushResidual(frameDeltaBuf)
-                ) {
-                    hasMoved = true
-                    onMoveCursorDelta(frameDeltaBuf[0], frameDeltaBuf[1])
+                val outcome = tapDisambiguator.onFinalUpOrCancel(
+                    isCleanUp = isCleanUp,
+                    allowTapClick = tapMode,
+                    elapsedMs = elapsedMs
+                )
+                when (outcome) {
+                    VirtualCursorTapDisambiguator.UpOutcome.RELEASE_LEFT_CLICK -> {
+                        resetGesture()
+                        onLeftClickHoldChanged(false)
+                        return true
+                    }
+                    VirtualCursorTapDisambiguator.UpOutcome.RELEASE_RIGHT_CLICK -> {
+                        resetGesture()
+                        onRightClickHoldChanged(false)
+                        return true
+                    }
+                    VirtualCursorTapDisambiguator.UpOutcome.RIGHT_CLICK_TAP -> {
+                        resetGesture()
+                        onRightClickTap()
+                        return true
+                    }
+                    VirtualCursorTapDisambiguator.UpOutcome.NONE -> {
+                        if ((!tapMode || startedDrag) && motionProcessor.flushResidual(frameDeltaBuf)) {
+                            hasMoved = true
+                            onMoveCursorDelta(frameDeltaBuf[0], frameDeltaBuf[1])
+                        }
+                        val moved = hasMoved && startedDrag
+                        resetGesture()
+                        onDragFinished(moved)
+                        return true
+                    }
                 }
-                val moved = hasMoved && startedDrag
-                resetGesture()
-                onDragFinished(moved)
-                if (wasQuickTap) {
-                    onSingleTapClick()
-                }
-                return true
             }
         }
         return true
     }
 
     fun resetGesture() {
+        gestureHandler.removeCallbacks(rightClickCommitRunnable)
         stopVsyncLoop()
         motionProcessor.reset()
         physicalMouseReader.reset()
         physicalMouseButtonsDownMask = 0
+        tapDisambiguator.reset()
         isFingerDown = false
         activePointerId = MotionEvent.INVALID_POINTER_ID
         hasMoved = false

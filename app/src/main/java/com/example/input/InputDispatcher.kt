@@ -5,6 +5,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import com.example.model.CameraLookMode
@@ -16,6 +17,7 @@ import com.example.model.MouseKeyCodes
 import com.example.model.OverlayControl
 import com.example.model.OverlaySettings
 import com.example.overlay.MbCameraDeltaFilter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -442,16 +444,16 @@ class InputDispatcher(
     fun isMacroRunning(controlId: String): Boolean = macroRunningFlags[controlId]?.get() == true
 
     /**
-     * Executes a macro button sequence in a background coroutine (`CoroutineScope(Dispatchers.IO)`)
-     * without blocking the main/UI thread:
+     * Executes a macro button sequence in a background coroutine
+     * (`CoroutineScope(SupervisorJob() + Dispatchers.Default)`) without blocking the main/UI thread:
      * - Guarded by a per-macro `isRunning` [AtomicBoolean] so rapid accidental double-taps cannot
      *   overlap or corrupt the running sequence, always reset inside a `finally` block.
      * - In [MacroExecutionMode.SIMULTANEOUS], triggers all non-empty key/mouse slots together
      *   with zero delay, holds briefly (or until release when [holdUntilRelease] is true), and
      *   dispatches `ACTION_UP` cleanly for every slot.
-     * - In [MacroExecutionMode.SEQUENTIAL], loops through every non-empty slot from start to
-     *   finish on a single tap, delaying by `slot.delayMs` and dispatching both `ACTION_DOWN` and
-     *   `ACTION_UP` (with a 28ms hold gap) for both Shizuku and AccessibilityService backends.
+     * - In [MacroExecutionMode.SEQUENTIAL], loops through every non-empty slot (up to 10 slots)
+     *   from start to finish on a single tap: `ACTION_DOWN` -> `delay(40ms)` -> `ACTION_UP` ->
+     *   `delay(nextSlot.delayMs)` for both Shizuku and AccessibilityService backends.
      */
     fun startMacro(
         controlId: String,
@@ -483,12 +485,33 @@ class InputDispatcher(
                     tapHoldMs = MACRO_TAP_HOLD_MS,
                     releaseSignal = if (holdUntilRelease) run.releaseSignal else null,
                     isForceCancelled = { run.forceCancelled || !isActive },
-                    onAction = { code, pressed, slotIndex, slotTag ->
+                    onAction = { code, pressed, _, slotTag ->
                         val label = "$sourceTag:$slotTag"
                         withContext(injectionDispatcher) {
-                            if (run.forceCancelled) return@withContext
-                            if (pressed) {
-                                if (run.pressedDownCodes.remove(code)) {
+                            if (pressed && run.forceCancelled) return@withContext
+                            try {
+                                if (pressed) {
+                                    if (run.pressedDownCodes.remove(code)) {
+                                        executeSingleActionOnInputThread(
+                                            code = code,
+                                            pressed = false,
+                                            sourceTag = label,
+                                            bypassMinHold = true,
+                                            isMacroPulse = true
+                                        )
+                                    }
+                                    executeSingleActionOnInputThread(
+                                        code = code,
+                                        pressed = true,
+                                        sourceTag = label,
+                                        bypassMinHold = true,
+                                        isMacroPulse = true
+                                    )
+                                    if (!isInstantCode(code)) {
+                                        run.pressedDownCodes.add(code)
+                                    }
+                                } else {
+                                    run.pressedDownCodes.remove(code)
                                     executeSingleActionOnInputThread(
                                         code = code,
                                         pressed = false,
@@ -497,24 +520,21 @@ class InputDispatcher(
                                         isMacroPulse = true
                                     )
                                 }
-                                executeSingleActionOnInputThread(
-                                    code = code,
-                                    pressed = true,
-                                    sourceTag = label,
-                                    isMacroPulse = true
-                                )
-                                if (!isInstantCode(code)) {
-                                    run.pressedDownCodes.add(code)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (t: Throwable) {
+                                runCatching {
+                                    Log.w("InputDispatcher", "Macro slot failed ($label, code=$code, pressed=$pressed)", t)
                                 }
-                            } else {
-                                run.pressedDownCodes.remove(code)
-                                executeSingleActionOnInputThread(
-                                    code = code,
-                                    pressed = false,
-                                    sourceTag = label,
-                                    bypassMinHold = true,
-                                    isMacroPulse = true
-                                )
+                                if (loggingEnabled) {
+                                    recordEvent(
+                                        actionLabel = "WARN",
+                                        keyLabel = KeyMappingCatalog.resolveShortLabel(code),
+                                        detail = "Macro slot error [$label]: ${t.javaClass.simpleName}",
+                                        backendTag = "MACRO",
+                                        isDown = false
+                                    )
+                                }
                             }
                         }
                     },
@@ -526,23 +546,32 @@ class InputDispatcher(
                                 for (i in batchSlots.indices) {
                                     val code = batchSlots[i].keyCode
                                     val slotLabel = "$label:S${i + 1}"
-                                    if (run.pressedDownCodes.remove(code)) {
+                                    try {
+                                        if (run.pressedDownCodes.remove(code)) {
+                                            executeSingleActionOnInputThread(
+                                                code = code,
+                                                pressed = false,
+                                                sourceTag = slotLabel,
+                                                bypassMinHold = true,
+                                                isMacroPulse = true
+                                            )
+                                        }
                                         executeSingleActionOnInputThread(
                                             code = code,
-                                            pressed = false,
+                                            pressed = true,
                                             sourceTag = slotLabel,
                                             bypassMinHold = true,
                                             isMacroPulse = true
                                         )
-                                    }
-                                    executeSingleActionOnInputThread(
-                                        code = code,
-                                        pressed = true,
-                                        sourceTag = slotLabel,
-                                        isMacroPulse = true
-                                    )
-                                    if (!isInstantCode(code)) {
-                                        run.pressedDownCodes.add(code)
+                                        if (!isInstantCode(code)) {
+                                            run.pressedDownCodes.add(code)
+                                        }
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (t: Throwable) {
+                                        runCatching {
+                                            Log.w("InputDispatcher", "Macro batch DOWN failed ($slotLabel, code=$code)", t)
+                                        }
                                     }
                                 }
                             } else {
@@ -550,14 +579,22 @@ class InputDispatcher(
                                     val code = batchSlots[i].keyCode
                                     if (isInstantCode(code)) continue
                                     val slotLabel = "$label:S${i + 1}"
-                                    run.pressedDownCodes.remove(code)
-                                    executeSingleActionOnInputThread(
-                                        code = code,
-                                        pressed = false,
-                                        sourceTag = slotLabel,
-                                        bypassMinHold = true,
-                                        isMacroPulse = true
-                                    )
+                                    try {
+                                        run.pressedDownCodes.remove(code)
+                                        executeSingleActionOnInputThread(
+                                            code = code,
+                                            pressed = false,
+                                            sourceTag = slotLabel,
+                                            bypassMinHold = true,
+                                            isMacroPulse = true
+                                        )
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (t: Throwable) {
+                                        runCatching {
+                                            Log.w("InputDispatcher", "Macro batch UP failed ($slotLabel, code=$code)", t)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -565,7 +602,7 @@ class InputDispatcher(
                 )
             } finally {
                 withContext(NonCancellable + injectionDispatcher) {
-                    releaseRunCodesOnInjector(run, "$sourceTag:Release")
+                    runCatching { releaseRunCodesOnInjector(run, "$sourceTag:Release") }
                 }
                 activeMacroRuns.remove(controlId, run)
                 runningFlag.set(false)
@@ -707,7 +744,8 @@ class InputDispatcher(
                     canUseShizuku = canUseShizuku,
                     canUseA11y = canUseA11y,
                     backend = backend,
-                    a11yTapDurationMs = if (isMacroPulse) A11Y_MACRO_TAP_DURATION_MS else A11Y_DEFAULT_TAP_DURATION_MS
+                    a11yTapDurationMs = if (isMacroPulse) A11Y_MACRO_TAP_DURATION_MS else A11Y_DEFAULT_TAP_DURATION_MS,
+                    bypassMinHold = bypassMinHold
                 )
             }
             MouseKeyCodes.MOUSE_SCROLL_UP,
@@ -852,7 +890,7 @@ class InputDispatcher(
                         activeMouseButtonMask = activeMouseButtonMask or button
                         val downOk = shizukuBridge.injectMouseButton(button, MotionEvent.ACTION_DOWN, targetX, targetY)
                         if (isVisibleCursorActive || isMbPcMouseModeActive() || !isUnlimited) {
-                            delay(holdMs)
+                            delay(maxOf(holdMs, MIN_CLICK_PULSE_HOLD_MS))
                         }
                         activeMouseButtonMask = activeMouseButtonMask and button.inv()
                         val upResolved = unobstructedPointResolver?.invoke(cursorScreenX, cursorScreenY)
@@ -1729,7 +1767,8 @@ class InputDispatcher(
         canUseShizuku: Boolean,
         canUseA11y: Boolean,
         backend: String,
-        a11yTapDurationMs: Long = A11Y_DEFAULT_TAP_DURATION_MS
+        a11yTapDurationMs: Long = A11Y_DEFAULT_TAP_DURATION_MS,
+        bypassMinHold: Boolean = false
     ) {
         if (!sandboxOnlyMode && !shouldAllowMouseButtonOnInputThread(button, pressed)) {
             return
@@ -1750,7 +1789,8 @@ class InputDispatcher(
             canUseShizuku = canUseShizuku,
             canUseA11y = canUseA11y,
             backend = backend,
-            a11yTapDurationMs = a11yTapDurationMs
+            a11yTapDurationMs = a11yTapDurationMs,
+            bypassMinHold = bypassMinHold
         )
     }
 
@@ -1762,7 +1802,8 @@ class InputDispatcher(
         canUseShizuku: Boolean,
         canUseA11y: Boolean,
         backend: String,
-        a11yTapDurationMs: Long = A11Y_DEFAULT_TAP_DURATION_MS
+        a11yTapDurationMs: Long = A11Y_DEFAULT_TAP_DURATION_MS,
+        bypassMinHold: Boolean = false
     ) {
         val resolvedPoint = unobstructedPointResolver?.invoke(cursorScreenX, cursorScreenY)
         val targetX = resolvedPoint?.first ?: cursorScreenX
@@ -1793,7 +1834,7 @@ class InputDispatcher(
                 }
             }
         } else {
-            val enforceMinHold = isVisibleCursorActive || isMbPcMouseModeActive()
+            val enforceMinHold = !bypassMinHold && (isVisibleCursorActive || isMbPcMouseModeActive())
             val downTime = if (enforceMinHold) lastMcButtonDownUptimeMs[button] else null
             val elapsedMs = if (downTime != null) SystemClock.uptimeMillis() - downTime else MIN_CLICK_PULSE_HOLD_MS
             if (!sandboxOnlyMode && enforceMinHold && downTime != null && elapsedMs in 0L until MIN_CLICK_PULSE_HOLD_MS) {
@@ -2103,22 +2144,23 @@ class InputDispatcher(
     companion object {
         private const val MAX_LOG_ENTRIES = 60
         private const val MIN_KEY_TAP_HOLD_MS = 32L
-        internal const val MIN_CLICK_PULSE_HOLD_MS = 40L
+        internal const val MIN_CLICK_PULSE_HOLD_MS = 45L
         internal const val MACRO_TAP_HOLD_MS = 40L
-        private const val A11Y_DEFAULT_TAP_DURATION_MS = 40L
+        private const val A11Y_DEFAULT_TAP_DURATION_MS = 45L
         private const val A11Y_MACRO_TAP_DURATION_MS = 40L
         private const val KEYBOARD_WARNING_THROTTLE_MS = 4500L
 
         /**
-         * Canonical pure `SOURCE_MOUSE` single-pointer click lifecycle for Mode C (LMB & RMB).
+         * Canonical Roblox/Blox Fruits-compatible pure `SOURCE_MOUSE` single-pointer click lifecycle:
+         * `HOVER_MOVE -> DOWN -> BUTTON_PRESS -> [45ms hold / MOVE drag] -> BUTTON_RELEASE -> UP -> HOVER_MOVE`.
          */
         internal fun resolveVisibleCursorMouseButtonSequence(): List<Int> = listOf(
-            MotionEvent.ACTION_HOVER_EXIT,
+            MotionEvent.ACTION_HOVER_MOVE,
             MotionEvent.ACTION_DOWN,
             MotionEvent.ACTION_BUTTON_PRESS,
             MotionEvent.ACTION_BUTTON_RELEASE,
             MotionEvent.ACTION_UP,
-            MotionEvent.ACTION_HOVER_ENTER
+            MotionEvent.ACTION_HOVER_MOVE
         )
     }
 }
@@ -2202,14 +2244,11 @@ private suspend fun runMacroSequenceBody(
         }
         MacroExecutionMode.SEQUENTIAL -> {
             for (i in safeSlots.indices) {
-                val slot = safeSlots[i]
-                val stepDelayMs = slot.delayMs.coerceIn(0, OverlayControl.MAX_MACRO_DELAY_MS).toLong()
-                if (stepDelayMs > 0L) {
-                    delay(stepDelayMs)
-                }
                 if (isForceCancelled()) break
+                val slot = safeSlots[i]
                 val code = slot.keyCode
-                val slotTag = "S${i + 1}${if (stepDelayMs > 0L) "+${stepDelayMs}ms" else ""}"
+                val slotDelayMs = if (i > 0) slot.delayMs.coerceIn(0, OverlayControl.MAX_MACRO_DELAY_MS).toLong() else 0L
+                val slotTag = "S${i + 1}${if (slotDelayMs > 0L) "+${slotDelayMs}ms" else ""}"
                 onAction(code, true, i, slotTag)
                 val isInstant = code == MouseKeyCodes.MOUSE_SCROLL_UP ||
                     code == MouseKeyCodes.MOUSE_SCROLL_DOWN ||
@@ -2217,6 +2256,13 @@ private suspend fun runMacroSequenceBody(
                 if (!isInstant) {
                     delay(tapHoldMs.coerceAtLeast(1L))
                     onAction(code, false, i, slotTag)
+                }
+                if (i < safeSlots.lastIndex) {
+                    if (isForceCancelled()) break
+                    val nextDelayMs = safeSlots[i + 1].delayMs.coerceIn(0, OverlayControl.MAX_MACRO_DELAY_MS).toLong()
+                    if (nextDelayMs > 0L) {
+                        delay(nextDelayMs)
+                    }
                 }
             }
         }

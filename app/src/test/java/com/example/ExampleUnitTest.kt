@@ -20,6 +20,7 @@ import com.example.model.OverlayControl
 import com.example.model.OverlayInputMode
 import com.example.model.OverlaySettings
 import com.example.overlay.MbCameraDeltaFilter
+import com.example.overlay.VirtualCursorTapDisambiguator
 import com.example.overlay.computePhysicalMouseStepDelta
 import com.example.ui.theme.paletteForTheme
 import kotlinx.coroutines.CompletableDeferred
@@ -614,8 +615,8 @@ class ExampleUnitTest {
 
     @Test
     fun clickPulseHoldMeetsMinimumRegistrationThreshold() {
-        assertTrue(InputDispatcher.MIN_CLICK_PULSE_HOLD_MS in 35L..50L)
-        assertEquals(40L, InputDispatcher.MIN_CLICK_PULSE_HOLD_MS)
+        assertTrue(InputDispatcher.MIN_CLICK_PULSE_HOLD_MS in 40L..55L)
+        assertEquals(45L, InputDispatcher.MIN_CLICK_PULSE_HOLD_MS)
         assertEquals(40L, InputDispatcher.MACRO_TAP_HOLD_MS)
     }
 
@@ -648,14 +649,72 @@ class ExampleUnitTest {
     fun modeCVisibleCursorEmitsFullHoverAndButtonLifecycleSequence() {
         assertEquals(
             listOf(
-                MotionEvent.ACTION_HOVER_EXIT,
+                MotionEvent.ACTION_HOVER_MOVE,
                 MotionEvent.ACTION_DOWN,
                 MotionEvent.ACTION_BUTTON_PRESS,
                 MotionEvent.ACTION_BUTTON_RELEASE,
                 MotionEvent.ACTION_UP,
-                MotionEvent.ACTION_HOVER_ENTER
+                MotionEvent.ACTION_HOVER_MOVE
             ),
             InputDispatcher.resolveVisibleCursorMouseButtonSequence()
+        )
+    }
+
+    @Test
+    fun virtualCursorTapDisambiguatorHandlesRightClickLeftClickHoldAndSlop() {
+        val d = VirtualCursorTapDisambiguator()
+
+        // 1. Quick 1-finger tap -> Right-Click (BUTTON_SECONDARY)
+        d.onFirstFingerDown()
+        assertTrue(d.pendingRightClickCommit)
+        assertEquals(
+            VirtualCursorTapDisambiguator.UpOutcome.RIGHT_CLICK_TAP,
+            d.onFinalUpOrCancel(isCleanUp = true, allowTapClick = true, elapsedMs = 35L)
+        )
+        assertFalse(d.pendingRightClickCommit)
+        assertFalse(d.isTwoFingerGesture)
+
+        // 2. 2-finger tap within 50ms -> cancels Right-Click, starts Left-Click, ignores pointer lift
+        d.onFirstFingerDown()
+        assertTrue(d.onPointerDown(pointerCount = 2))
+        assertFalse(d.pendingRightClickCommit)
+        assertTrue(d.isTwoFingerGesture)
+        assertTrue(d.leftClickHoldActive)
+        assertFalse(d.onDisambiguationTimeout(enableRightClickHold = true))
+        assertTrue(d.shouldIgnorePointerUp())
+        assertEquals(
+            VirtualCursorTapDisambiguator.UpOutcome.RELEASE_LEFT_CLICK,
+            d.onFinalUpOrCancel(isCleanUp = true, allowTapClick = true, elapsedMs = 90L)
+        )
+        assertFalse(d.isTwoFingerGesture)
+        assertFalse(d.leftClickHoldActive)
+
+        // 3. 1-finger hold past 50ms in M-B -> starts Right-Click hold and releases cleanly on lift
+        d.onFirstFingerDown()
+        assertTrue(d.onDisambiguationTimeout(enableRightClickHold = true))
+        assertTrue(d.rightClickHoldActive)
+        assertFalse(d.onPointerDown(pointerCount = 2))
+        assertEquals(
+            VirtualCursorTapDisambiguator.UpOutcome.RELEASE_RIGHT_CLICK,
+            d.onFinalUpOrCancel(isCleanUp = true, allowTapClick = true, elapsedMs = 300L)
+        )
+        assertFalse(d.rightClickHoldActive)
+
+        // 4. Moving past tap slop before 50ms cancels Right-Click so cursor/camera drag emits zero clicks
+        d.onFirstFingerDown()
+        assertTrue(d.onExceededTapSlop())
+        assertFalse(d.pendingRightClickCommit)
+        assertFalse(d.onDisambiguationTimeout(enableRightClickHold = true))
+        assertEquals(
+            VirtualCursorTapDisambiguator.UpOutcome.NONE,
+            d.onFinalUpOrCancel(isCleanUp = true, allowTapClick = true, elapsedMs = 120L)
+        )
+
+        // 5. ACTION_CANCEL never emits a tap click
+        d.onFirstFingerDown()
+        assertEquals(
+            VirtualCursorTapDisambiguator.UpOutcome.NONE,
+            d.onFinalUpOrCancel(isCleanUp = false, allowTapClick = true, elapsedMs = 20L)
         )
     }
 
@@ -714,5 +773,171 @@ class ExampleUnitTest {
             ),
             cancelEvents
         )
+    }
+
+    @Test
+    fun tenSlotMacroExecutesFullSequenceFromOneTapAndPreservesJsonCompatibility() = runBlocking {
+        assertEquals(10, OverlayControl.MAX_MACRO_SLOTS)
+
+        // 1. Backward compatibility: legacy 4-slot JSON loads cleanly
+        val legacyFourSlotJson = """
+            {
+              "id": "legacy-4",
+              "name": "Legacy Four",
+              "controls": [
+                {
+                  "id": "m-4",
+                  "type": "MACRO",
+                  "name": "OldFour",
+                  "keyCode": 45,
+                  "macroExecutionMode": "SEQUENTIAL",
+                  "simultaneousMode": false,
+                  "macroDelayMs": 25,
+                  "macroSlots": [
+                    { "keyCode": 45, "delayMs": 0 },
+                    { "keyCode": 33, "delayMs": 25 },
+                    { "keyCode": 62, "delayMs": 40, "useCustomDelay": true },
+                    { "keyCode": 34, "delayMs": 25 }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedFour = ProfileJsonSerializer.fromJson(legacyFourSlotJson).getOrThrow().controls.single()
+        assertEquals(4, parsedFour.effectiveMacroSlots().size)
+        assertEquals(listOf(0, 25, 40, 25), parsedFour.effectiveMacroSlots().map { it.delayMs })
+
+        // 2. Full 10-slot JSON round-trip (plus capping > 10 slots)
+        val tenKeyCodes = listOf(
+            KeyEvent.KEYCODE_1,
+            KeyEvent.KEYCODE_2,
+            KeyEvent.KEYCODE_3,
+            KeyEvent.KEYCODE_4,
+            KeyEvent.KEYCODE_5,
+            KeyEvent.KEYCODE_6,
+            KeyEvent.KEYCODE_7,
+            KeyEvent.KEYCODE_8,
+            KeyEvent.KEYCODE_9,
+            KeyEvent.KEYCODE_0
+        )
+        val tenSlots = tenKeyCodes.mapIndexed { idx, code ->
+            MacroSlot(
+                keyCode = code,
+                delayMs = if (idx == 0) 0 else idx * 5,
+                useCustomDelay = idx > 0
+            )
+        }
+        val tenProfile = ControlProfile(
+            id = "ten-slot-profile",
+            name = "Ten Slot Combo",
+            controls = listOf(
+                OverlayControl(
+                    id = "m-10",
+                    type = ControlType.MACRO,
+                    name = "Combo10",
+                    simultaneousMode = false,
+                    macroExecutionMode = MacroExecutionMode.SEQUENTIAL,
+                    macroDelayMs = 10,
+                    macroSlots = tenSlots + MacroSlot(keyCode = KeyEvent.KEYCODE_Z, delayMs = 50)
+                )
+            )
+        )
+        val roundTrippedTen = ProfileJsonSerializer.fromJson(ProfileJsonSerializer.toJson(tenProfile))
+            .getOrThrow()
+            .controls
+            .single()
+        assertEquals(10, roundTrippedTen.macroSlots.size)
+        assertEquals(tenKeyCodes, roundTrippedTen.effectiveMacroSlots().map { it.keyCode })
+
+        // 3. Single call executes ALL 10 slots strictly in order (DOWN -> hold -> UP per slot)
+        val isRunning = AtomicBoolean(false)
+        val events = mutableListOf<Pair<Int, Boolean>>()
+        val ran = executeMacroSequence(
+            slots = roundTrippedTen.effectiveMacroSlots(),
+            mode = MacroExecutionMode.SEQUENTIAL,
+            isRunning = isRunning,
+            tapHoldMs = 2L,
+            onAction = { code, pressed, _, _ ->
+                events.add(code to pressed)
+            }
+        )
+        assertTrue(ran)
+        assertFalse(isRunning.get())
+        val expectedPairs = tenKeyCodes.flatMap { listOf(it to true, it to false) }
+        assertEquals(expectedPairs, events)
+    }
+
+    @Test
+    fun macroHandlesDuplicateSequentialKeysAndIsolatesConcurrentMacros() = runBlocking {
+        // Duplicate keyCode across consecutive slots emits clean DOWN/UP pairs for every slot
+        val dupGuard = AtomicBoolean(false)
+        val dupEvents = mutableListOf<Pair<Int, Boolean>>()
+        val dupSlots = listOf(
+            MacroSlot(keyCode = KeyEvent.KEYCODE_E, delayMs = 0),
+            MacroSlot(keyCode = KeyEvent.KEYCODE_E, delayMs = 2),
+            MacroSlot(keyCode = KeyEvent.KEYCODE_E, delayMs = 2)
+        )
+        val dupRan = executeMacroSequence(
+            slots = dupSlots,
+            mode = MacroExecutionMode.SEQUENTIAL,
+            isRunning = dupGuard,
+            tapHoldMs = 2L,
+            onAction = { code, pressed, _, _ -> dupEvents.add(code to pressed) }
+        )
+        assertTrue(dupRan)
+        assertFalse(dupGuard.get())
+        assertEquals(
+            listOf(
+                KeyEvent.KEYCODE_E to true,
+                KeyEvent.KEYCODE_E to false,
+                KeyEvent.KEYCODE_E to true,
+                KeyEvent.KEYCODE_E to false,
+                KeyEvent.KEYCODE_E to true,
+                KeyEvent.KEYCODE_E to false
+            ),
+            dupEvents
+        )
+
+        // Two distinct macros run concurrently without blocking or colliding
+        val guardA = AtomicBoolean(false)
+        val guardB = AtomicBoolean(false)
+        val eventsA = mutableListOf<Int>()
+        val eventsB = mutableListOf<Int>()
+        val jobA = launch(Dispatchers.Default) {
+            executeMacroSequence(
+                slots = listOf(
+                    MacroSlot(KeyEvent.KEYCODE_Q, 0),
+                    MacroSlot(KeyEvent.KEYCODE_W, 5),
+                    MacroSlot(KeyEvent.KEYCODE_E, 5)
+                ),
+                mode = MacroExecutionMode.SEQUENTIAL,
+                isRunning = guardA,
+                tapHoldMs = 5L,
+                onAction = { code, pressed, _, _ ->
+                    if (pressed) synchronized(eventsA) { eventsA.add(code) }
+                }
+            )
+        }
+        val jobB = launch(Dispatchers.Default) {
+            executeMacroSequence(
+                slots = listOf(
+                    MacroSlot(KeyEvent.KEYCODE_1, 0),
+                    MacroSlot(KeyEvent.KEYCODE_2, 5),
+                    MacroSlot(KeyEvent.KEYCODE_3, 5)
+                ),
+                mode = MacroExecutionMode.SEQUENTIAL,
+                isRunning = guardB,
+                tapHoldMs = 5L,
+                onAction = { code, pressed, _, _ ->
+                    if (pressed) synchronized(eventsB) { eventsB.add(code) }
+                }
+            )
+        }
+        jobA.join()
+        jobB.join()
+        assertFalse(guardA.get())
+        assertFalse(guardB.get())
+        assertEquals(listOf(KeyEvent.KEYCODE_Q, KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_E), eventsA)
+        assertEquals(listOf(KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_2, KeyEvent.KEYCODE_3), eventsB)
     }
 }

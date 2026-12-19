@@ -239,9 +239,10 @@ class FloatingOverlayService :
     private var virtualCursorPointerOverlay: VirtualMousePointerOverlay? = null
     private var virtualCursorPointerParams: WindowManager.LayoutParams? = null
 
-    // Mode B (Universal Touch-Drag) physical mouse button states
+    // Mode B (Universal Touch-Drag) & gesture-driven virtual mouse button states
     private var mbPrimaryLmbDown: Boolean = false
     private var mbSecondaryRmbDragging: Boolean = false
+    private var mbRightClickHoldActive: Boolean = false
 
     // Dynamic click-through tracking for overlay buttons & balls directly underneath the visible cursor
     private val cursorHoverPassThroughViews = HashSet<View>()
@@ -1700,6 +1701,9 @@ class FloatingOverlayService :
             }
         }
         cursorModeToggleView?.resetTouchState()
+        mbPrimaryLmbDown = false
+        mbSecondaryRmbDragging = false
+        mbRightClickHoldActive = false
         resetCameraLookStateForModeTransition()
         restoreAllCursorHoverPassThroughControls()
         restoreTemporaryClickPassThroughWindows()
@@ -1971,7 +1975,19 @@ class FloatingOverlayService :
                 handleVirtualCursorDragStarted()
             },
             onSingleTapClick = {
-                handleVisibleCursorSingleTapClick()
+                handleVirtualCursorClickTap(MouseKeyCodes.MOUSE_RMB, "RightClickTap")
+            },
+            onRightClickTap = {
+                handleVirtualCursorClickTap(MouseKeyCodes.MOUSE_RMB, "OneFingerRightClick")
+            },
+            onRightClickHoldChanged = { pressed ->
+                handleVirtualCursorHoldButton(MouseKeyCodes.MOUSE_RMB, pressed, "OneFingerRightClickHold")
+            },
+            onRightClickDragDelta = { dragDx, dragDy ->
+                handleVirtualCursorRightClickDragDelta(dragDx, dragDy)
+            },
+            onLeftClickHoldChanged = { pressed ->
+                handleVirtualCursorHoldButton(MouseKeyCodes.MOUSE_LMB, pressed, "TwoFingerLeftClick")
             },
             onPhysicalMouseScroll = { vScroll ->
                 handlePhysicalMouseScroll(vScroll)
@@ -2653,7 +2669,7 @@ class FloatingOverlayService :
         return maxOf(24L, frameMs + 8L)
     }
 
-    private fun handleVisibleCursorSingleTapClick() {
+    private fun handleVirtualCursorClickTap(code: Int, sourceTag: String) {
         val isModeC = isVisibleCursorModeActive()
         val isModeB = isTouchDragCameraModeActive()
         if (!isModeC && !isModeB) return
@@ -2673,13 +2689,52 @@ class FloatingOverlayService :
         mainHandler.postDelayed({
             if (!isDestroyed && (isVisibleCursorModeActive() || isTouchDragCameraModeActive())) {
                 PojavControlApp.from(this).container.inputDispatcher.sendMouseClickPulse(
-                    code = MouseKeyCodes.MOUSE_LMB,
-                    sourceTag = if (isTouchDragCameraModeActive()) "ModeBCursorTap" else "VisibleCursorTap"
+                    code = code,
+                    sourceTag = sourceTag
                 )
             } else {
                 restoreVisibleCursorBgAfterClick()
             }
         }, injectDelayMs)
+    }
+
+    private fun handleVirtualCursorHoldButton(code: Int, pressed: Boolean, sourceTag: String) {
+        if (isDestroyed || (!isVisibleCursorModeActive() && !isTouchDragCameraModeActive())) {
+            if (!pressed && code == MouseKeyCodes.MOUSE_RMB) mbRightClickHoldActive = false
+            return
+        }
+        if (code == MouseKeyCodes.MOUSE_RMB) {
+            mbRightClickHoldActive = pressed
+        } else if (code == MouseKeyCodes.MOUSE_LMB) {
+            mbPrimaryLmbDown = pressed
+        }
+        PojavControlApp.from(this).container.inputDispatcher.sendControlAction(
+            code = code,
+            pressed = pressed,
+            sourceTag = sourceTag
+        )
+    }
+
+    private fun handleVirtualCursorRightClickDragDelta(dxPx: Float, dyPx: Float) {
+        if (isDestroyed || !mbRightClickHoldActive) return
+        val settings = settingsFlowState.value
+        val appContainer = PojavControlApp.from(this).container
+        val (sw, sh) = cachedScreenDimensionsPx()
+        val maxX = (sw - 4).coerceAtLeast(4).toFloat()
+        val maxY = (sh - 4).coerceAtLeast(4).toFloat()
+        val (scaledDx, scaledDy) = scaleCursorDelta(dxPx, dyPx, settings)
+        val nextX = (appContainer.inputDispatcher.cursorScreenX + scaledDx).coerceIn(4f, maxX)
+        val nextY = (appContainer.inputDispatcher.cursorScreenY + scaledDy).coerceIn(4f, maxY)
+        virtualCursorPointerOverlay?.updateCursorPosition(nextX, nextY)
+        updateControlPassThroughForCursorTip(nextX, nextY)
+        appContainer.inputDispatcher.sendCursorMove(
+            screenX = nextX,
+            screenY = nextY,
+            dx = scaledDx,
+            dy = scaledDy,
+            sendRelative = false,
+            immediate = true
+        )
     }
 
     private fun restoreVisibleCursorBgAfterClick() {
@@ -2853,6 +2908,7 @@ class FloatingOverlayService :
     private fun detachVirtualMouseWindows() {
         mbPrimaryLmbDown = false
         mbSecondaryRmbDragging = false
+        mbRightClickHoldActive = false
         deactivateCameraTouchDragSession()
         mainHandler.removeCallbacks(restoreVisibleBgTouchableRunnable)
         mainHandler.removeCallbacks(restoreCameraBgTouchableRunnable)
@@ -3473,11 +3529,11 @@ class FloatingOverlayService :
                     extraKeyCodes = listOf(MouseKeyCodes.MOUSE_LMB),
                     macroSlots = listOf(
                         MacroSlot(keyCode = MouseKeyCodes.MOUSE_RMB, delayMs = 0),
-                        MacroSlot(keyCode = MouseKeyCodes.MOUSE_LMB, delayMs = 0)
+                        MacroSlot(keyCode = MouseKeyCodes.MOUSE_LMB, delayMs = 40)
                     ),
-                    macroExecutionMode = MacroExecutionMode.SIMULTANEOUS,
-                    simultaneousMode = true,
-                    macroDelayMs = 0,
+                    macroExecutionMode = MacroExecutionMode.SEQUENTIAL,
+                    simultaneousMode = false,
+                    macroDelayMs = 40,
                     xExpression = "(\$screen_width - \$width) * 0.5 + $offsetStep",
                     yExpression = "(\$screen_height - \$height) * 0.5 + $offsetStep",
                     widthDp = 64f,

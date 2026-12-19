@@ -64,11 +64,19 @@ class ShizukuInputUserService(
     private var cameraPointerActive: Boolean = false
     private var activeButtonState: Int = 0
     private var streamDownTime: Long = 0L
+    private var lastMouseEventTime: Long = 0L
     private var camX: Float = 640f
     private var camY: Float = 360f
     private var clickX: Float = 640f
     private var clickY: Float = 360f
     private var hasHoveredOnce: Boolean = false
+
+    private fun nextMouseEventTime(floorTime: Long = 0L): Long {
+        val now = SystemClock.uptimeMillis()
+        val next = maxOf(now, floorTime, lastMouseEventTime + 1L)
+        lastMouseEventTime = next
+        return next
+    }
 
     // Multi-touch-safe Virtual Touch-Drag Camera state (SOURCE_TOUCHSCREEN, dedicated pointerId = 9)
     @Volatile
@@ -779,56 +787,29 @@ class ShizukuInputUserService(
                             true
                         }
                     } else {
-                        // No active camera pointer -> pointer 1 starts a clean 1-pointer stream
-                        streamDownTime = now
-                        val needsHoverSync = !hasHoveredOnce ||
-                            kotlin.math.abs(safeX - camX) > 1.5f ||
-                            kotlin.math.abs(safeY - camY) > 1.5f
-                        if (!hasHoveredOnce) {
-                            dispatchSinglePointerLocked(
-                                pointerId = CAMERA_POINTER_ID,
-                                action = MotionEvent.ACTION_HOVER_ENTER,
-                                buttonState = 0,
-                                actionButton = 0,
-                                x = safeX,
-                                y = safeY,
-                                downTime = now,
-                                eventTime = now,
-                                vScroll = 0f,
-                                pressure = 0f
-                            )
-                        }
-                        if (needsHoverSync) {
-                            dispatchSinglePointerLocked(
-                                pointerId = CAMERA_POINTER_ID,
-                                action = MotionEvent.ACTION_HOVER_MOVE,
-                                buttonState = 0,
-                                actionButton = 0,
-                                x = safeX,
-                                y = safeY,
-                                downTime = now,
-                                eventTime = now,
-                                vScroll = 0f,
-                                pressure = 0f
-                            )
-                        }
-                        camX = safeX
-                        camY = safeY
-                        if (hasHoveredOnce) {
-                            dispatchSinglePointerLocked(
-                                pointerId = CAMERA_POINTER_ID,
-                                action = MotionEvent.ACTION_HOVER_EXIT,
-                                buttonState = 0,
-                                actionButton = 0,
-                                x = clickX,
-                                y = clickY,
-                                downTime = now,
-                                eventTime = now,
-                                vScroll = 0f,
-                                pressure = 0f
-                            )
-                        }
+                        // Unified Roblox/Blox Fruits-compatible pure SOURCE_MOUSE sequence on CLICK_POINTER_ID:
+                        // 1. Fresh ACTION_HOVER_MOVE (locks internal pointer to exact raw cursor coords)
+                        // 2. ACTION_DOWN (consistent streamDownTime, buttonState = newState)
+                        // 3. ACTION_BUTTON_PRESS (actionButton = button, buttonState = newState)
+                        val hoverTime = nextMouseEventTime(now)
+                        dispatchSinglePointerLocked(
+                            pointerId = CLICK_POINTER_ID,
+                            action = MotionEvent.ACTION_HOVER_MOVE,
+                            buttonState = 0,
+                            actionButton = 0,
+                            x = clickX,
+                            y = clickY,
+                            downTime = hoverTime,
+                            eventTime = hoverTime,
+                            vScroll = 0f,
+                            pressure = 0f
+                        )
+                        camX = clickX
+                        camY = clickY
                         hasHoveredOnce = true
+
+                        val downTime = nextMouseEventTime(hoverTime + 1L)
+                        streamDownTime = downTime
                         val downOk = dispatchSinglePointerLocked(
                             pointerId = CLICK_POINTER_ID,
                             action = MotionEvent.ACTION_DOWN,
@@ -837,10 +818,11 @@ class ShizukuInputUserService(
                             x = clickX,
                             y = clickY,
                             downTime = streamDownTime,
-                            eventTime = now,
+                            eventTime = downTime,
                             vScroll = 0f,
                             pressure = 1f
                         )
+                        val pressTime = nextMouseEventTime(downTime + 1L)
                         val pressOk = if (downOk) {
                             dispatchSinglePointerLocked(
                                 pointerId = CLICK_POINTER_ID,
@@ -850,7 +832,7 @@ class ShizukuInputUserService(
                                 x = clickX,
                                 y = clickY,
                                 downTime = streamDownTime,
-                                eventTime = now,
+                                eventTime = pressTime,
                                 vScroll = 0f,
                                 pressure = 1f
                             )
@@ -859,6 +841,7 @@ class ShizukuInputUserService(
                         }
                         if (!downOk || !pressOk) {
                             if (downOk) {
+                                val abortTime = nextMouseEventTime(pressTime + 1L)
                                 dispatchSinglePointerLocked(
                                     pointerId = CLICK_POINTER_ID,
                                     action = MotionEvent.ACTION_UP,
@@ -867,7 +850,7 @@ class ShizukuInputUserService(
                                     x = clickX,
                                     y = clickY,
                                     downTime = streamDownTime,
-                                    eventTime = now,
+                                    eventTime = abortTime,
                                     vScroll = 0f,
                                     pressure = 0f
                                 )
@@ -940,7 +923,10 @@ class ShizukuInputUserService(
                         relOk
                     }
                 } else {
-                    val relEvTime = maxOf(now, dt + 1L)
+                    // 5. ACTION_BUTTON_RELEASE (post-release buttonState, actionButton = button)
+                    // 6. ACTION_UP (buttonState = 0, same streamDownTime)
+                    // 7. ACTION_HOVER_MOVE (returns cursor cleanly to hover state at exact click coords)
+                    val relEvTime = nextMouseEventTime(dt + 1L)
                     val relOk = dispatchSinglePointerLocked(
                         pointerId = CLICK_POINTER_ID,
                         action = MotionEvent.ACTION_BUTTON_RELEASE,
@@ -954,6 +940,7 @@ class ShizukuInputUserService(
                         pressure = if (newState != 0) 1f else 0f
                     )
                     if (newState == 0) {
+                        val upEvTime = nextMouseEventTime(relEvTime + 1L)
                         val upOk = dispatchSinglePointerLocked(
                             pointerId = CLICK_POINTER_ID,
                             action = MotionEvent.ACTION_UP,
@@ -962,22 +949,25 @@ class ShizukuInputUserService(
                             x = clickX,
                             y = clickY,
                             downTime = dt,
-                            eventTime = relEvTime,
+                            eventTime = upEvTime,
                             vScroll = 0f,
                             pressure = 0f
                         )
+                        val hoverEvTime = nextMouseEventTime(upEvTime + 1L)
                         dispatchSinglePointerLocked(
-                            pointerId = CAMERA_POINTER_ID,
-                            action = MotionEvent.ACTION_HOVER_ENTER,
+                            pointerId = CLICK_POINTER_ID,
+                            action = MotionEvent.ACTION_HOVER_MOVE,
                             buttonState = 0,
                             actionButton = 0,
                             x = clickX,
                             y = clickY,
-                            downTime = relEvTime,
-                            eventTime = relEvTime,
+                            downTime = hoverEvTime,
+                            eventTime = hoverEvTime,
                             vScroll = 0f,
                             pressure = 0f
                         )
+                        camX = clickX
+                        camY = clickY
                         streamDownTime = 0L
                         hasHoveredOnce = true
                         relOk || upOk
@@ -1061,11 +1051,12 @@ class ShizukuInputUserService(
                     )
                 }
                 hasButtonHeld -> {
-                    // Mouse button held without camera pointer (e.g. Visible Cursor LMB/RMB drag)
+                    // Mouse button held without camera pointer (e.g. Blox Fruits RMB camera drag or Visible Cursor LMB drag)
                     clickX = safeX.coerceAtLeast(0f)
                     clickY = safeY.coerceAtLeast(0f)
                     camX = clickX
                     camY = clickY
+                    val moveEvTime = nextMouseEventTime(dt + 1L)
                     dispatchSinglePointerLocked(
                         pointerId = CLICK_POINTER_ID,
                         action = MotionEvent.ACTION_MOVE,
@@ -1074,7 +1065,7 @@ class ShizukuInputUserService(
                         x = clickX,
                         y = clickY,
                         downTime = dt,
-                        eventTime = now,
+                        eventTime = moveEvTime,
                         vScroll = 0f,
                         relX = dx,
                         relY = dy,

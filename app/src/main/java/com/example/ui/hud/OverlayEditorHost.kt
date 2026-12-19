@@ -439,11 +439,11 @@ private fun createNewControl(type: ControlType, existingControls: List<OverlayCo
                 extraKeyCodes = listOf(MouseKeyCodes.MOUSE_LMB),
                 macroSlots = listOf(
                     MacroSlot(keyCode = MouseKeyCodes.MOUSE_RMB, delayMs = 0),
-                    MacroSlot(keyCode = MouseKeyCodes.MOUSE_LMB, delayMs = 0)
+                    MacroSlot(keyCode = MouseKeyCodes.MOUSE_LMB, delayMs = 40)
                 ),
-                macroExecutionMode = MacroExecutionMode.SIMULTANEOUS,
-                simultaneousMode = true,
-                macroDelayMs = 0,
+                macroExecutionMode = MacroExecutionMode.SEQUENTIAL,
+                simultaneousMode = false,
+                macroDelayMs = 40,
                 xExpression = "(\$screen_width - \$width) * 0.5 + $offsetStep",
                 yExpression = "(\$screen_height - \$height) * 0.5 + $offsetStep",
                 widthDp = 64f,

@@ -369,31 +369,42 @@ fun OverlayHudCanvas(
                                                     val slots = hit.control.effectiveMacroSlots()
                                                     val resolvedKeyCode = com.example.overlay.resolveEffectiveButtonKeyCode(hit.control)
                                                     if (hit.control.isToggle) {
-                                                        val nowOn = !(toggledControlIds[hit.control.id] == true)
-                                                        toggledControlIds[hit.control.id] = nowOn
-                                                        if (isMacro) {
-                                                            if (nowOn) {
-                                                                inputDispatcher.startMacro(
-                                                                    controlId = hit.control.id,
-                                                                    slots = slots,
-                                                                    mode = hit.control.effectiveMacroExecutionMode(),
-                                                                    sourceTag = "Toggle:${hit.control.name}",
-                                                                    holdUntilRelease = hit.control.effectiveMacroExecutionMode() == MacroExecutionMode.SIMULTANEOUS
-                                                                )
+                                                        val hitMode = hit.control.effectiveMacroExecutionMode()
+                                                        if (isMacro && hitMode == MacroExecutionMode.SEQUENTIAL) {
+                                                            inputDispatcher.startMacro(
+                                                                controlId = hit.control.id,
+                                                                slots = slots,
+                                                                mode = hitMode,
+                                                                sourceTag = "MacroTap:${hit.control.name}",
+                                                                holdUntilRelease = false
+                                                            )
+                                                        } else {
+                                                            val nowOn = !(toggledControlIds[hit.control.id] == true)
+                                                            toggledControlIds[hit.control.id] = nowOn
+                                                            if (isMacro) {
+                                                                if (nowOn) {
+                                                                    inputDispatcher.startMacro(
+                                                                        controlId = hit.control.id,
+                                                                        slots = slots,
+                                                                        mode = hitMode,
+                                                                        sourceTag = "Toggle:${hit.control.name}",
+                                                                        holdUntilRelease = hitMode == MacroExecutionMode.SIMULTANEOUS
+                                                                    )
+                                                                } else {
+                                                                    inputDispatcher.releaseMacro(
+                                                                        controlId = hit.control.id,
+                                                                        sourceTag = "Toggle:${hit.control.name}",
+                                                                        forceCancel = true
+                                                                    )
+                                                                }
                                                             } else {
-                                                                inputDispatcher.releaseMacro(
-                                                                    controlId = hit.control.id,
-                                                                    sourceTag = "Toggle:${hit.control.name}",
-                                                                    forceCancel = true
+                                                                inputDispatcher.sendControlCombo(
+                                                                    resolvedKeyCode,
+                                                                    hit.control.extraKeyCodes,
+                                                                    pressed = nowOn,
+                                                                    sourceTag = "Toggle:${hit.control.name}"
                                                                 )
                                                             }
-                                                        } else {
-                                                            inputDispatcher.sendControlCombo(
-                                                                resolvedKeyCode,
-                                                                hit.control.extraKeyCodes,
-                                                                pressed = nowOn,
-                                                                sourceTag = "Toggle:${hit.control.name}"
-                                                            )
                                                         }
                                                     } else {
                                                         pressedControlIds[hit.control.id] = true
