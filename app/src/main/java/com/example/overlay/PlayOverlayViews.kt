@@ -2048,9 +2048,6 @@ class FullScreenVirtualMouseSurfaceView(
         private set
 
     @Volatile
-    var isVisibleCursorMode: Boolean = false
-
-    @Volatile
     var isTouchDragMode: Boolean = false
 
     @Volatile
@@ -2091,7 +2088,7 @@ class FullScreenVirtualMouseSurfaceView(
     private var exceededTapSlop = false
     private var startedDrag = false
     private val rightClickCommitRunnable = Runnable {
-        if (!isFingerDown || (!isTouchDragMode && !isVisibleCursorMode)) return@Runnable
+        if (!isFingerDown || !isTouchDragMode) return@Runnable
         if (tapDisambiguator.onDisambiguationTimeout(enableRightClickHold = isTouchDragMode)) {
             onRightClickHoldChanged(true)
         }
@@ -2194,7 +2191,7 @@ class FullScreenVirtualMouseSurfaceView(
         val moved = physicalMouseReader.feedEvent(
             event = event,
             processor = motionProcessor,
-            isVisibleCursorMode = isVisibleCursorMode || isTouchDragMode,
+            isVisibleCursorMode = isTouchDragMode,
             accelerationEnabled = accelerationEnabled,
             accelerationStrength = accelerationStrength,
             smoothingAmount = cameraSmoothing
@@ -2255,7 +2252,7 @@ class FullScreenVirtualMouseSurfaceView(
                 hasMoved = false
                 exceededTapSlop = false
                 motionProcessor.reset()
-                if (isTouchDragMode || isVisibleCursorMode) {
+                if (isTouchDragMode) {
                     // Defer shrinking the full-screen overlay until movement exceeds tap slop so
                     // 2-finger taps are ALWAYS captured cleanly without leaking touches into Roblox.
                     startedDrag = false
@@ -2275,7 +2272,7 @@ class FullScreenVirtualMouseSurfaceView(
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 isFingerDown = true
-                if (isTouchDragMode || isVisibleCursorMode) {
+                if (isTouchDragMode) {
                     if (tapDisambiguator.onPointerDown(event.pointerCount)) {
                         gestureHandler.removeCallbacks(rightClickCommitRunnable)
                         stopVsyncLoop()
@@ -2331,9 +2328,8 @@ class FullScreenVirtualMouseSurfaceView(
                     return true
                 }
 
-                val visibleMode = isVisibleCursorMode
                 val touchDragMode = isTouchDragMode
-                val tapMode = visibleMode || touchDragMode
+                val tapMode = touchDragMode
                 val accelOn = accelerationEnabled
                 val accelStrength = accelerationStrength
                 val smoothing = cameraSmoothing
@@ -2364,7 +2360,7 @@ class FullScreenVirtualMouseSurfaceView(
                             rawDxPx = dx,
                             rawDyPx = dy,
                             dtMs = dtMs,
-                            isVisibleCursorMode = visibleMode,
+                            isVisibleCursorMode = false,
                             accelerationEnabled = accelOn,
                             accelerationStrength = accelStrength,
                             smoothingAmount = smoothing
@@ -2398,7 +2394,7 @@ class FullScreenVirtualMouseSurfaceView(
                         rawDxPx = dx,
                         rawDyPx = dy,
                         dtMs = dtMs,
-                        isVisibleCursorMode = visibleMode,
+                        isVisibleCursorMode = false,
                         accelerationEnabled = accelOn,
                         accelerationStrength = accelStrength,
                         smoothingAmount = smoothing
@@ -2444,7 +2440,7 @@ class FullScreenVirtualMouseSurfaceView(
                 gestureHandler.removeCallbacks(rightClickCommitRunnable)
                 val isCleanUp = event.actionMasked == MotionEvent.ACTION_UP
                 val elapsedMs = SystemClock.uptimeMillis() - downUptimeMs
-                val tapMode = isVisibleCursorMode || isTouchDragMode
+                val tapMode = isTouchDragMode
 
                 val outcome = tapDisambiguator.onFinalUpOrCancel(
                     isCleanUp = isCleanUp,

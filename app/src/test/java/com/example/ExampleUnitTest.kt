@@ -1,5 +1,6 @@
 package com.example
 
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import androidx.compose.ui.graphics.Color
@@ -22,6 +23,9 @@ import com.example.model.OverlaySettings
 import com.example.overlay.MbCameraDeltaFilter
 import com.example.overlay.VirtualCursorTapDisambiguator
 import com.example.overlay.computePhysicalMouseStepDelta
+import com.example.overlay.mc.McCursorProtocol
+import com.example.overlay.mc.McGestureClassifier
+import com.example.overlay.mc.McMouseStateMachine
 import com.example.ui.theme.paletteForTheme
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -646,17 +650,129 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun modeCVisibleCursorEmitsFullHoverAndButtonLifecycleSequence() {
+    fun mcMouseStateMachineUsesDedicatedPointerIdAndAuthenticMouseLifecycle() {
+        val sm = McMouseStateMachine(initialX = 500f, initialY = 300f)
+
+        // Ensure MC pointerId is strictly isolated from MA (0, 1) and MB (2, 10..15)
+        assertEquals(3, McCursorProtocol.MC_POINTER_ID)
+        assertEquals(KeyEventMetadata.MC_MOUSE_POINTER_ID, McCursorProtocol.MC_POINTER_ID)
+        assertNotEquals(KeyEventMetadata.MB_CAMERA_MOUSE_POINTER_ID, McCursorProtocol.MC_POINTER_ID)
+        assertNotEquals(KeyEventMetadata.CAMERA_TOUCH_POINTER_ID, McCursorProtocol.MC_POINTER_ID)
+
+        // 1. Initial hover move emits HOVER_ENTER then HOVER_MOVE on SOURCE_MOUSE / TOOL_TYPE_MOUSE
+        val hover = sm.planMove(520f, 310f, 20f, 10f, nowMs = 100L)
+        assertEquals(listOf(MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE), hover.map { it.action })
+        assertTrue(hover.all { it.pointerId == McCursorProtocol.MC_POINTER_ID })
+        assertTrue(hover.all { it.source == InputDevice.SOURCE_MOUSE && it.toolType == MotionEvent.TOOL_TYPE_MOUSE })
+
+        // 2. Left-click press -> drag move -> release emits authentic full lifecycle with preserved downTime
+        val down = sm.planButton(MotionEvent.BUTTON_PRIMARY, pressed = true, x = 520f, y = 310f, nowMs = 120L)
         assertEquals(
-            listOf(
-                MotionEvent.ACTION_HOVER_MOVE,
-                MotionEvent.ACTION_DOWN,
-                MotionEvent.ACTION_BUTTON_PRESS,
-                MotionEvent.ACTION_BUTTON_RELEASE,
-                MotionEvent.ACTION_UP,
-                MotionEvent.ACTION_HOVER_MOVE
-            ),
-            InputDispatcher.resolveVisibleCursorMouseButtonSequence()
+            listOf(MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_DOWN, MotionEvent.ACTION_BUTTON_PRESS),
+            down.map { it.action }
+        )
+        assertEquals(MotionEvent.BUTTON_PRIMARY, down.last().buttonState)
+        assertEquals(MotionEvent.BUTTON_PRIMARY, down.last().actionButton)
+        val dt = down[1].downTime
+        assertEquals(dt, down[2].downTime)
+
+        val drag = sm.planMove(580f, 340f, 60f, 30f, nowMs = 140L)
+        assertEquals(listOf(MotionEvent.ACTION_MOVE), drag.map { it.action })
+        assertEquals(dt, drag[0].downTime)
+        assertEquals(MotionEvent.BUTTON_PRIMARY, drag[0].buttonState)
+        assertEquals(McCursorProtocol.MC_POINTER_ID, drag[0].pointerId)
+
+        val up = sm.planButton(MotionEvent.BUTTON_PRIMARY, pressed = false, x = 580f, y = 340f, nowMs = 170L)
+        assertEquals(
+            listOf(MotionEvent.ACTION_BUTTON_RELEASE, MotionEvent.ACTION_UP, MotionEvent.ACTION_HOVER_MOVE),
+            up.map { it.action }
+        )
+        assertEquals(MotionEvent.BUTTON_PRIMARY, up[0].actionButton)
+        assertEquals(0, up[0].buttonState)
+        assertEquals(dt, up[0].downTime)
+        assertEquals(dt, up[1].downTime)
+        assertEquals(0, sm.activeButtons)
+
+        // 3. Right-click (BUTTON_SECONDARY) + chord with primary keeps stream alive until both release
+        val rmbDown = sm.planButton(MotionEvent.BUTTON_SECONDARY, pressed = true, x = 580f, y = 340f, nowMs = 200L)
+        assertEquals(MotionEvent.BUTTON_SECONDARY, rmbDown.last().actionButton)
+        assertEquals(MotionEvent.BUTTON_SECONDARY, rmbDown.last().buttonState)
+
+        val chordDown = sm.planButton(MotionEvent.BUTTON_PRIMARY, pressed = true, x = 580f, y = 340f, nowMs = 210L)
+        assertEquals(listOf(MotionEvent.ACTION_BUTTON_PRESS), chordDown.map { it.action })
+        assertEquals(MotionEvent.BUTTON_PRIMARY or MotionEvent.BUTTON_SECONDARY, chordDown[0].buttonState)
+
+        val chordUp = sm.planButton(MotionEvent.BUTTON_PRIMARY, pressed = false, x = 580f, y = 340f, nowMs = 220L)
+        assertEquals(listOf(MotionEvent.ACTION_BUTTON_RELEASE), chordUp.map { it.action })
+        assertEquals(MotionEvent.BUTTON_SECONDARY, chordUp[0].buttonState)
+
+        // 4. Scroll stays on dedicated pointerId = 3 and preserves active buttonState
+        val scroll = sm.planScroll(580f, 340f, 1f, nowMs = 230L)
+        assertEquals(MotionEvent.ACTION_SCROLL, scroll?.action)
+        assertEquals(McCursorProtocol.MC_POINTER_ID, scroll?.pointerId)
+        assertEquals(MotionEvent.BUTTON_SECONDARY, scroll?.buttonState)
+
+        // 5. Reset releases held buttons cleanly and emits HOVER_EXIT
+        val reset = sm.planReset(nowMs = 250L)
+        assertTrue(reset.any { it.action == MotionEvent.ACTION_BUTTON_RELEASE && it.actionButton == MotionEvent.BUTTON_SECONDARY })
+        assertTrue(reset.any { it.action == MotionEvent.ACTION_UP })
+        assertEquals(MotionEvent.ACTION_HOVER_EXIT, reset.last().action)
+        assertEquals(0, sm.activeButtons)
+        assertFalse(sm.hoverEntered)
+
+        // Verify strictly monotonic timestamps across all emitted events
+        val allEvents = hover + down + drag + up + rmbDown + chordDown + chordUp + listOfNotNull(scroll) + reset
+        assertTrue(allEvents.all { it.pointerId == McCursorProtocol.MC_POINTER_ID })
+        assertTrue(allEvents.all { it.source == InputDevice.SOURCE_MOUSE && it.toolType == MotionEvent.TOOL_TYPE_MOUSE })
+        for (i in 1 until allEvents.size) {
+            assertTrue("Non-monotonic eventTime at $i", allEvents[i].eventTime > allEvents[i - 1].eventTime)
+        }
+    }
+
+    @Test
+    fun mcGestureClassifierSupportsTapLeftTwoFingerRightAndLongPressDrag() {
+        val gc = McGestureClassifier()
+
+        // 1-finger quick tap -> LEFT_CLICK_TAP (BUTTON_PRIMARY)
+        gc.onFirstFingerDown()
+        assertEquals(
+            McGestureClassifier.UpOutcome.LEFT_CLICK_TAP,
+            gc.onFinalUpOrCancel(isCleanUp = true, elapsedMs = 45L)
+        )
+
+        // 2-finger tap within window -> RIGHT_CLICK_TAP (BUTTON_SECONDARY)
+        gc.onFirstFingerDown()
+        assertTrue(gc.onPointerDown(pointerCount = 2))
+        assertTrue(gc.shouldIgnorePointerUp())
+        assertEquals(
+            McGestureClassifier.UpOutcome.RIGHT_CLICK_TAP,
+            gc.onFinalUpOrCancel(isCleanUp = true, elapsedMs = 110L)
+        )
+
+        // 1-finger drag past slop -> hover move, zero click on lift
+        gc.onFirstFingerDown()
+        assertTrue(gc.onExceededTapSlop())
+        assertTrue(gc.isHoverDragging)
+        assertFalse(gc.onLongPressTimeout())
+        assertEquals(
+            McGestureClassifier.UpOutcome.NONE,
+            gc.onFinalUpOrCancel(isCleanUp = true, elapsedMs = 200L)
+        )
+
+        // 1-finger long-press hold -> Left-Click drag hold, released on lift
+        gc.onFirstFingerDown()
+        assertTrue(gc.onLongPressTimeout())
+        assertTrue(gc.isLeftDragHolding)
+        assertEquals(
+            McGestureClassifier.UpOutcome.RELEASE_LEFT_DRAG,
+            gc.onFinalUpOrCancel(isCleanUp = true, elapsedMs = 600L)
+        )
+
+        // ACTION_CANCEL never fires a click
+        gc.onFirstFingerDown()
+        assertEquals(
+            McGestureClassifier.UpOutcome.NONE,
+            gc.onFinalUpOrCancel(isCleanUp = false, elapsedMs = 20L)
         )
     }
 

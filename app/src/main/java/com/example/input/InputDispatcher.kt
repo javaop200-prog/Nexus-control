@@ -94,8 +94,8 @@ class InputDispatcher(
     private var lastLmbDownUptimeMs: Long = 0L
     private var lastRmbDownUptimeMs: Long = 0L
     private var suppressedMouseDownMask: Int = 0
-    private val lastMcButtonDownUptimeMs = HashMap<Int, Long>(4)
-    private val pendingMcButtonReleaseRunnables = HashMap<Int, Runnable>(4)
+    private val lastMbButtonDownUptimeMs = HashMap<Int, Long>(4)
+    private val pendingMbButtonReleaseRunnables = HashMap<Int, Runnable>(4)
 
     // Mode B (Universal Touch-Drag) isolated virtual touchscreen button tracking (inputThread)
     private var activeMbTouchButtonsMask: Int = 0
@@ -327,7 +327,13 @@ class InputDispatcher(
     var cameraLookMode: CameraLookMode = CameraLookMode.NATIVE_MOUSE
 
     @Volatile
-    var isVisibleCursorActive: Boolean = false
+    var mcMouseButtonInterceptor: ((button: Int, pressed: Boolean) -> Boolean)? = null
+
+    @Volatile
+    var mcMouseClickInterceptor: ((button: Int) -> Boolean)? = null
+
+    @Volatile
+    var mcMouseScrollInterceptor: ((vScroll: Float) -> Boolean)? = null
 
     @Volatile
     var universalTouchDragEnabled: Boolean = false
@@ -842,6 +848,9 @@ class InputDispatcher(
             MouseKeyCodes.MOUSE_MMB -> MotionEvent.BUTTON_TERTIARY
             else -> return
         }
+        if (!sandboxOnlyMode && mcMouseClickInterceptor?.invoke(button) == true) {
+            return
+        }
         val label = when (code) {
             MouseKeyCodes.MOUSE_LMB -> "LMB"
             MouseKeyCodes.MOUSE_RMB -> "RMB"
@@ -889,7 +898,7 @@ class InputDispatcher(
                     val injected = if (canUseShizuku) {
                         activeMouseButtonMask = activeMouseButtonMask or button
                         val downOk = shizukuBridge.injectMouseButton(button, MotionEvent.ACTION_DOWN, targetX, targetY)
-                        if (isVisibleCursorActive || isMbPcMouseModeActive() || !isUnlimited) {
+                        if (isMbPcMouseModeActive() || !isUnlimited) {
                             delay(maxOf(holdMs, MIN_CLICK_PULSE_HOLD_MS))
                         }
                         activeMouseButtonMask = activeMouseButtonMask and button.inv()
@@ -1412,7 +1421,7 @@ class InputDispatcher(
                 run.isRunning.set(false)
             }
             releaseAllHeldKeyboardKeysOnInputThread()
-            releaseAllPendingMcReleasesOnInputThread()
+            releaseAllPendingMbReleasesOnInputThread()
             releaseAllMbPointersOnInputThread()
             mbCameraDeltaFilter.reset()
             activeMouseButtonMask = 0
@@ -1452,7 +1461,7 @@ class InputDispatcher(
             mbCameraDeltaFilter.reset()
         }
         inputHandler.post {
-            releaseAllPendingMcReleasesOnInputThread()
+            releaseAllPendingMbReleasesOnInputThread()
             releaseAllMbPointersOnInputThread()
             isCameraTouchActive = false
             shizukuBridge.setCameraPointerActive(false, cursorScreenX, cursorScreenY)
@@ -1694,6 +1703,9 @@ class InputDispatcher(
     }
 
     private fun dispatchMouseButton(button: Int, label: String, pressed: Boolean, sourceTag: String) {
+        if (!sandboxOnlyMode && mcMouseButtonInterceptor?.invoke(button, pressed) == true) {
+            return
+        }
         val mbActive = !sandboxOnlyMode && isMbUniversalTouchRoutingActive()
         if (!sandboxOnlyMode && suppressMouseEventsForTouchCamera && !mbActive && pressed) {
             return
@@ -1770,6 +1782,9 @@ class InputDispatcher(
         a11yTapDurationMs: Long = A11Y_DEFAULT_TAP_DURATION_MS,
         bypassMinHold: Boolean = false
     ) {
+        if (!sandboxOnlyMode && mcMouseButtonInterceptor?.invoke(button, pressed) == true) {
+            return
+        }
         if (!sandboxOnlyMode && !shouldAllowMouseButtonOnInputThread(button, pressed)) {
             return
         }
@@ -1810,7 +1825,7 @@ class InputDispatcher(
         val targetY = resolvedPoint?.second ?: cursorScreenY
 
         if (pressed) {
-            pendingMcButtonReleaseRunnables.remove(button)?.let {
+            pendingMbButtonReleaseRunnables.remove(button)?.let {
                 inputHandler.removeCallbacks(it)
                 activeMouseButtonMask = activeMouseButtonMask and button.inv()
                 if (!sandboxOnlyMode && shouldUseShizuku()) {
@@ -1824,8 +1839,8 @@ class InputDispatcher(
                 } else {
                     false
                 }
-                if (injected && (isVisibleCursorActive || isMbPcMouseModeActive())) {
-                    lastMcButtonDownUptimeMs[button] = SystemClock.uptimeMillis()
+                if (injected && isMbPcMouseModeActive()) {
+                    lastMbButtonDownUptimeMs[button] = SystemClock.uptimeMillis()
                 }
                 // NEVER fall back to Accessibility dispatchTapAt (SOURCE_TOUCHSCREEN / TOOL_TYPE_FINGER)
                 // when Shizuku is active or in M-B PC-mode — finger touch events flip games to Touch UI.
@@ -1834,15 +1849,15 @@ class InputDispatcher(
                 }
             }
         } else {
-            val enforceMinHold = !bypassMinHold && (isVisibleCursorActive || isMbPcMouseModeActive())
-            val downTime = if (enforceMinHold) lastMcButtonDownUptimeMs[button] else null
+            val enforceMinHold = !bypassMinHold && isMbPcMouseModeActive()
+            val downTime = if (enforceMinHold) lastMbButtonDownUptimeMs[button] else null
             val elapsedMs = if (downTime != null) SystemClock.uptimeMillis() - downTime else MIN_CLICK_PULSE_HOLD_MS
             if (!sandboxOnlyMode && enforceMinHold && downTime != null && elapsedMs in 0L until MIN_CLICK_PULSE_HOLD_MS) {
                 val remaining = MIN_CLICK_PULSE_HOLD_MS - elapsedMs
-                pendingMcButtonReleaseRunnables.remove(button)?.let { inputHandler.removeCallbacks(it) }
+                pendingMbButtonReleaseRunnables.remove(button)?.let { inputHandler.removeCallbacks(it) }
                 val releaseTask = Runnable {
-                    pendingMcButtonReleaseRunnables.remove(button)
-                    lastMcButtonDownUptimeMs.remove(button)
+                    pendingMbButtonReleaseRunnables.remove(button)
+                    lastMbButtonDownUptimeMs.remove(button)
                     activeMouseButtonMask = activeMouseButtonMask and button.inv()
                     if (shouldUseShizuku()) {
                         val upPt = unobstructedPointResolver?.invoke(cursorScreenX, cursorScreenY)
@@ -1855,11 +1870,11 @@ class InputDispatcher(
                     }
                     onMouseClickPassThroughComplete?.invoke()
                 }
-                pendingMcButtonReleaseRunnables[button] = releaseTask
+                pendingMbButtonReleaseRunnables[button] = releaseTask
                 inputHandler.postDelayed(releaseTask, remaining)
             } else {
-                lastMcButtonDownUptimeMs.remove(button)
-                pendingMcButtonReleaseRunnables.remove(button)?.let { inputHandler.removeCallbacks(it) }
+                lastMbButtonDownUptimeMs.remove(button)
+                pendingMbButtonReleaseRunnables.remove(button)?.let { inputHandler.removeCallbacks(it) }
                 activeMouseButtonMask = activeMouseButtonMask and button.inv()
                 if (!sandboxOnlyMode && canUseShizuku) {
                     shizukuBridge.injectMouseButton(button, MotionEvent.ACTION_UP, targetX, targetY)
@@ -1989,15 +2004,18 @@ class InputDispatcher(
         activeMbTouchButtonsMask = 0
     }
 
-    private fun releaseAllPendingMcReleasesOnInputThread() {
-        for (r in pendingMcButtonReleaseRunnables.values) {
+    private fun releaseAllPendingMbReleasesOnInputThread() {
+        for (r in pendingMbButtonReleaseRunnables.values) {
             inputHandler.removeCallbacks(r)
         }
-        pendingMcButtonReleaseRunnables.clear()
-        lastMcButtonDownUptimeMs.clear()
+        pendingMbButtonReleaseRunnables.clear()
+        lastMbButtonDownUptimeMs.clear()
     }
 
     private fun dispatchMouseScroll(vScroll: Float, label: String, sourceTag: String = "") {
+        if (!sandboxOnlyMode && mcMouseScrollInterceptor?.invoke(vScroll) == true) {
+            return
+        }
         if (!sandboxOnlyMode && suppressMouseEventsForTouchCamera) return
         val canUseShizuku = shouldUseShizuku()
         val backend = if (sandboxOnlyMode) "SANDBOX" else if (canUseShizuku) "SHIZUKU" else "LOCAL"
@@ -2030,6 +2048,9 @@ class InputDispatcher(
         canUseShizuku: Boolean,
         backend: String
     ) {
+        if (!sandboxOnlyMode && mcMouseScrollInterceptor?.invoke(vScroll) == true) {
+            return
+        }
         inputHandler.removeCallbacks(cursorFlushRunnable)
         flushPendingCursorMoveOnInputThread(updateTimestamp = true)
         if (!sandboxOnlyMode && canUseShizuku) {
@@ -2149,19 +2170,6 @@ class InputDispatcher(
         private const val A11Y_DEFAULT_TAP_DURATION_MS = 45L
         private const val A11Y_MACRO_TAP_DURATION_MS = 40L
         private const val KEYBOARD_WARNING_THROTTLE_MS = 4500L
-
-        /**
-         * Canonical Roblox/Blox Fruits-compatible pure `SOURCE_MOUSE` single-pointer click lifecycle:
-         * `HOVER_MOVE -> DOWN -> BUTTON_PRESS -> [45ms hold / MOVE drag] -> BUTTON_RELEASE -> UP -> HOVER_MOVE`.
-         */
-        internal fun resolveVisibleCursorMouseButtonSequence(): List<Int> = listOf(
-            MotionEvent.ACTION_HOVER_MOVE,
-            MotionEvent.ACTION_DOWN,
-            MotionEvent.ACTION_BUTTON_PRESS,
-            MotionEvent.ACTION_BUTTON_RELEASE,
-            MotionEvent.ACTION_UP,
-            MotionEvent.ACTION_HOVER_MOVE
-        )
     }
 }
 

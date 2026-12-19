@@ -126,6 +126,7 @@ import com.example.ui.theme.TacticalAzure
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.springPressScale
+import com.example.overlay.mc.McCursorController
 import com.example.util.DisplayRefreshOptimizer
 import com.example.util.ExpressionEvaluator
 import kotlinx.coroutines.CoroutineScope
@@ -224,18 +225,21 @@ class FloatingOverlayService :
     @Volatile
     private var isVirtualCursorBgPassThrough: Boolean = true
     private var isVisibleCursorBgShrunk: Boolean = false
-    private var visibleClickPassThroughActive: Boolean = false
+    private var mbClickPassThroughActive: Boolean = false
     private var cameraTouchPassThroughActive: Boolean = false
     @Volatile
     private var cameraBgPassThroughSetAtMs: Long = 0L
-    private val restoreVisibleBgTouchableRunnable = Runnable {
-        restoreVisibleCursorBgAfterClick()
+    private val restoreMbBgTouchableRunnable = Runnable {
+        restoreMbCursorBgAfterClick()
     }
     private val restoreCameraBgTouchableRunnable = Runnable {
         restoreCameraBgAfterTouchDown()
     }
 
-    // Click-through visible arrow pointer (shown in BOTH Mode C Visible Cursor & Mode B Universal Touch-Drag)
+    // Standalone Mode C (MC) authentic mouse cursor controller (pointerId = 3, SOURCE_MOUSE)
+    private var mcCursorController: McCursorController? = null
+
+    // Click-through visible arrow pointer (used strictly by Mode B Universal Touch-Drag)
     private var virtualCursorPointerOverlay: VirtualMousePointerOverlay? = null
     private var virtualCursorPointerParams: WindowManager.LayoutParams? = null
 
@@ -438,10 +442,22 @@ class FloatingOverlayService :
         syncDisplayRefreshRate()
         appContainer.inputDispatcher.sandboxOnlyMode = false
         appContainer.inputDispatcher.loggingEnabled = false
+        mcCursorController = McCursorController(
+            context = this,
+            windowManager = windowManager,
+            shizukuBridge = appContainer.shizukuBridge,
+            onRaiseOverlayControlsAboveTouchLayer = {
+                if (!isDestroyed) {
+                    rebuildControlWindows(force = true)
+                    ensureToggleBallOnTop()
+                    ensureCursorModeToggleOnTop()
+                }
+            }
+        )
         appContainer.inputDispatcher.unobstructedPointResolver = ::resolveUnobstructedGamePoint
         appContainer.inputDispatcher.onPrepareMousePassThrough = ::prepareVirtualCursorBgPassThrough
         appContainer.inputDispatcher.onMouseClickPassThroughComplete = {
-            postSafe { restoreVisibleCursorBgAfterClick() }
+            postSafe { restoreMbCursorBgAfterClick() }
         }
         appContainer.inputDispatcher.onPrepareCameraTouchDown = ::prepareCameraTouchDownPassThrough
         appContainer.inputDispatcher.onRestoreCameraTouchPassThrough = ::scheduleRestoreCameraBgAfterTouchDown
@@ -660,7 +676,9 @@ class FloatingOverlayService :
         // (pass-through when cursor is OFF or during Camera Mode initial ACTION_DOWN settle)
         // so toggling cursor never rebuilds controls or swallows injected game touches.
         ensureVirtualCursorBgAttached(
-            initiallyTouchable = shouldShowVirtualCursor() && !isCameraCursorModeActive()
+            initiallyTouchable = shouldShowVirtualCursor() &&
+                !isCameraCursorModeActive() &&
+                !isMcCursorModeActive()
         )
         syncVirtualMouseWindows()
 
@@ -845,8 +863,8 @@ class FloatingOverlayService :
             return resolveUnobstructedTopStripPoint(startX, sw, maxX)
         }
 
-        // In Visible Cursor Mode (MC) and Universal Touch-Drag Mode (MB), click at the exact pointer tip.
-        if (isVisibleCursorModeActive() || isTouchDragCameraModeActive()) {
+        // In Universal Touch-Drag Mode (MB), click at the exact pointer tip.
+        if (isTouchDragCameraModeActive()) {
             return Pair(startX, startY)
         }
 
@@ -1869,7 +1887,7 @@ class FloatingOverlayService :
         return !isEditMode && isHudVisible && settingsFlowState.value.virtualCursorEnabled
     }
 
-    private fun isVisibleCursorModeActive(): Boolean {
+    private fun isMcCursorModeActive(): Boolean {
         return shouldShowVirtualCursor() && settingsFlowState.value.cursorMode == CursorMode.VISIBLE
     }
 
@@ -1888,11 +1906,11 @@ class FloatingOverlayService :
     }
 
     private fun shouldShowVisiblePointerOverlay(): Boolean {
-        return isVisibleCursorModeActive() || isTouchDragCameraModeActive()
+        return isTouchDragCameraModeActive()
     }
 
     private fun shouldEnableCursorTipPassThrough(): Boolean {
-        return isVisibleCursorModeActive() || isTouchDragCameraModeActive()
+        return isTouchDragCameraModeActive()
     }
 
     private fun syncRawMouseConsumptionFlags() {
@@ -2014,6 +2032,9 @@ class FloatingOverlayService :
 
     private fun forwardPhysicalMouseGenericMotion(event: MotionEvent): Boolean {
         if (isDestroyed || !shouldShowVirtualCursor()) return false
+        if (isMcCursorModeActive()) {
+            return mcCursorController?.handlePhysicalMouseEvent(event) == true
+        }
         return virtualCursorBgView?.handlePhysicalMouseEvent(event) == true
     }
 
@@ -2073,12 +2094,45 @@ class FloatingOverlayService :
     }
 
     private fun applySurfaceMotionConfig(view: FullScreenVirtualMouseSurfaceView, settings: OverlaySettings) {
-        view.isVisibleCursorMode = settings.cursorMode == CursorMode.VISIBLE
         view.isTouchDragMode = isTouchDragCameraModeActive()
         view.consumeAllRawMouseEvents = isTouchDragCameraModeActive()
         view.accelerationEnabled = settings.mouseAccelerationEnabled
         view.accelerationStrength = settings.mouseAccelerationStrength.coerceIn(0f, 2f)
         view.cameraSmoothing = settings.cameraSmoothing.coerceIn(0f, 1f)
+    }
+
+    private fun applyMcMotionConfig(settings: OverlaySettings) {
+        val controller = mcCursorController ?: return
+        val effectiveSens = (settings.cameraSensitivity.coerceIn(0.1f, 5.0f) *
+            settings.virtualCursorSpeed.coerceIn(0.1f, 5.0f)).coerceIn(0.1f, 5.0f)
+        val frameIntervalMs = (1000f / cachedMaxRefreshRateHz.coerceIn(60f, 120f)).roundToLong().coerceIn(8L, 17L)
+        controller.updateSettings(
+            cursorSizeDp = settings.virtualCursorSizeDp,
+            sensitivity = effectiveSens,
+            accelerationEnabled = settings.mouseAccelerationEnabled,
+            accelerationStrength = settings.mouseAccelerationStrength.coerceIn(0f, 2f),
+            smoothingAmount = settings.cameraSmoothing.coerceIn(0f, 1f),
+            frameIntervalMs = frameIntervalMs
+        )
+    }
+
+    private fun wireMcInputInterceptors(dispatcher: com.example.input.InputDispatcher, active: Boolean) {
+        if (active) {
+            val controller = mcCursorController
+            dispatcher.mcMouseButtonInterceptor = if (controller != null) {
+                { button, pressed -> controller.handleExternalMouseButton(button, pressed) }
+            } else null
+            dispatcher.mcMouseClickInterceptor = if (controller != null) {
+                { button -> controller.handleExternalMouseClick(button) }
+            } else null
+            dispatcher.mcMouseScrollInterceptor = if (controller != null) {
+                { vScroll -> controller.handleExternalMouseScroll(vScroll) }
+            } else null
+        } else {
+            dispatcher.mcMouseButtonInterceptor = null
+            dispatcher.mcMouseClickInterceptor = null
+            dispatcher.mcMouseScrollInterceptor = null
+        }
     }
 
     /**
@@ -2093,21 +2147,68 @@ class FloatingOverlayService :
             isHudVisible = isHudVisible
         )
         val shouldEnable = shouldShowVirtualCursor()
+        val isMcActive = isMcCursorModeActive()
         val showVisiblePointer = shouldShowVisiblePointerOverlay()
-        val isModeCVisible = isVisibleCursorModeActive()
         val touchDragModeActive = routingPolicy.universalTouchDragEnabled
 
         val appContainer = PojavControlApp.from(this).container
         appContainer.inputDispatcher.cameraLookMode = settings.cameraLookMode
-        appContainer.inputDispatcher.isVisibleCursorActive = isModeCVisible
         appContainer.inputDispatcher.universalTouchDragEnabled = touchDragModeActive
         appContainer.inputDispatcher.suppressMouseEventsForTouchCamera = routingPolicy.suppressMouseEventsForTouchCamera
+        wireMcInputInterceptors(appContainer.inputDispatcher, isMcActive)
 
         cursorModeToggleView?.updateState(
             settings.virtualCursorEnabled,
             settings.resolveOverlayInputMode()
         )
         syncRawMouseConsumptionFlags()
+
+        if (isMcActive) {
+            mbPrimaryLmbDown = false
+            mbSecondaryRmbDragging = false
+            mbRightClickHoldActive = false
+            mainHandler.removeCallbacks(cameraIdleReleaseRunnable)
+            deactivateCameraTouchDragSession()
+            mainHandler.removeCallbacks(restoreMbBgTouchableRunnable)
+            mainHandler.removeCallbacks(restoreCameraBgTouchableRunnable)
+            mbClickPassThroughActive = false
+            cameraTouchPassThroughActive = false
+            virtualCursorBgView?.let { bg ->
+                bg.resetGesture()
+                virtualCursorBgParams?.let { bp ->
+                    restoreBgFullScreenBoundsIfShrunk(bg, bp)
+                    if (!isVirtualCursorBgPassThrough ||
+                        (bp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
+                    ) {
+                        isVirtualCursorBgPassThrough = true
+                        bp.flags = bp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        safeUpdateViewLayout(bg, bp)
+                    }
+                }
+            }
+            syncVirtualPointerWindow(show = false, sizeDp = settings.virtualCursorSizeDp)
+            restoreAllCursorHoverPassThroughControls()
+            restoreTemporaryClickPassThroughWindows()
+            val (sw, sh) = cachedScreenDimensionsPx()
+            val effectiveSens = (settings.cameraSensitivity.coerceIn(0.1f, 5.0f) *
+                settings.virtualCursorSpeed.coerceIn(0.1f, 5.0f)).coerceIn(0.1f, 5.0f)
+            val frameIntervalMs = (1000f / cachedMaxRefreshRateHz.coerceIn(60f, 120f)).roundToLong().coerceIn(8L, 17L)
+            mcCursorController?.activate(
+                screenWidth = sw,
+                screenHeight = sh,
+                cursorSizeDp = settings.virtualCursorSizeDp,
+                sensitivity = effectiveSens,
+                accelerationEnabled = settings.mouseAccelerationEnabled,
+                accelerationStrength = settings.mouseAccelerationStrength.coerceIn(0f, 2f),
+                smoothingAmount = settings.cameraSmoothing.coerceIn(0f, 1f),
+                frameIntervalMs = frameIntervalMs,
+                initialX = appContainer.inputDispatcher.cursorScreenX,
+                initialY = appContainer.inputDispatcher.cursorScreenY
+            )
+            return
+        } else {
+            mcCursorController?.deactivate()
+        }
 
         if (virtualCursorBgView == null || virtualCursorBgParams == null) {
             val newlyAttached = ensureVirtualCursorBgAttached(initiallyTouchable = shouldEnable)
@@ -2138,9 +2239,9 @@ class FloatingOverlayService :
             mbSecondaryRmbDragging = false
             mainHandler.removeCallbacks(cameraIdleReleaseRunnable)
             deactivateCameraTouchDragSession()
-            mainHandler.removeCallbacks(restoreVisibleBgTouchableRunnable)
+            mainHandler.removeCallbacks(restoreMbBgTouchableRunnable)
             mainHandler.removeCallbacks(restoreCameraBgTouchableRunnable)
-            visibleClickPassThroughActive = false
+            mbClickPassThroughActive = false
             cameraTouchPassThroughActive = false
             bgView.resetGesture()
             restoreBgFullScreenBoundsIfShrunk(bgView, bgParams)
@@ -2161,13 +2262,13 @@ class FloatingOverlayService :
                 cameraTouchPassThroughActive = false
             }
             if (!showVisiblePointer) {
-                mainHandler.removeCallbacks(restoreVisibleBgTouchableRunnable)
-                visibleClickPassThroughActive = false
+                mainHandler.removeCallbacks(restoreMbBgTouchableRunnable)
+                mbClickPassThroughActive = false
             }
             if (!bgView.isFingerDown) {
                 restoreBgFullScreenBoundsIfShrunk(bgView, bgParams)
             }
-            if (!visibleClickPassThroughActive &&
+            if (!mbClickPassThroughActive &&
                 !cameraTouchPassThroughActive &&
                 (isVirtualCursorBgPassThrough ||
                     (bgParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0)
@@ -2208,10 +2309,11 @@ class FloatingOverlayService :
         mbSecondaryRmbDragging = false
         mainHandler.removeCallbacks(cameraIdleReleaseRunnable)
         mainHandler.removeCallbacks(restoreCameraBgTouchableRunnable)
-        mainHandler.removeCallbacks(restoreVisibleBgTouchableRunnable)
+        mainHandler.removeCallbacks(restoreMbBgTouchableRunnable)
         cameraTouchPassThroughActive = false
-        visibleClickPassThroughActive = false
+        mbClickPassThroughActive = false
         virtualCursorBgView?.resetGesture()
+        mcCursorController?.reset()
         val dispatcher = PojavControlApp.from(this).container.inputDispatcher
         dispatcher.universalTouchDragEnabled = false
         deactivateCameraTouchDragSession()
@@ -2332,10 +2434,7 @@ class FloatingOverlayService :
                 }
                 activateCameraTouchDragSession()
             }
-            return
         }
-        if (!isVisibleCursorModeActive()) return
-        shrinkBgSurfaceForActiveDrag()
     }
 
     private fun restoreBgFullScreenBoundsIfShrunk(
@@ -2390,25 +2489,6 @@ class FloatingOverlayService :
         val maxX = (sw - 4).coerceAtLeast(4).toFloat()
         val maxY = (sh - 4).coerceAtLeast(4).toFloat()
         val (scaledDx, scaledDy) = scaleCursorDelta(smoothedDx, smoothedDy, settings)
-
-        if (settings.cursorMode == CursorMode.VISIBLE) {
-            // Mode C (Visible Cursor): move GPU-accelerated arrow & inject live hover at tip (SOURCE_MOUSE)
-            val nextX = (appContainer.inputDispatcher.cursorScreenX + scaledDx).coerceIn(4f, maxX)
-            val nextY = (appContainer.inputDispatcher.cursorScreenY + scaledDy).coerceIn(4f, maxY)
-
-            virtualCursorPointerOverlay?.updateCursorPosition(nextX, nextY)
-            updateControlPassThroughForCursorTip(nextX, nextY)
-
-            appContainer.inputDispatcher.sendCursorMove(
-                screenX = nextX,
-                screenY = nextY,
-                dx = scaledDx,
-                dy = scaledDy,
-                sendRelative = false,
-                immediate = true
-            )
-            return
-        }
 
         if (settings.cameraLookMode == CameraLookMode.NATIVE_MOUSE) {
             // Mode A (Classic Native Mouse / Minecraft): UNTOUCHED
@@ -2476,10 +2556,6 @@ class FloatingOverlayService :
             restoreBgFullScreenBoundsIfShrunk(bgView, bgParams)
         }
         val appContainer = PojavControlApp.from(this).container
-        if (wasMoved && isVisibleCursorModeActive()) {
-            appContainer.inputDispatcher.flushPendingCursorMove()
-            return
-        }
         if (isNativeMouseCameraModeActive()) {
             appContainer.inputDispatcher.setCameraPointerActive(
                 active = false,
@@ -2670,12 +2746,10 @@ class FloatingOverlayService :
     }
 
     private fun handleVirtualCursorClickTap(code: Int, sourceTag: String) {
-        val isModeC = isVisibleCursorModeActive()
-        val isModeB = isTouchDragCameraModeActive()
-        if (!isModeC && !isModeB) return
+        if (!isTouchDragCameraModeActive()) return
         val dispatcher = PojavControlApp.from(this).container.inputDispatcher
-        mainHandler.removeCallbacks(restoreVisibleBgTouchableRunnable)
-        visibleClickPassThroughActive = true
+        mainHandler.removeCallbacks(restoreMbBgTouchableRunnable)
+        mbClickPassThroughActive = true
 
         val changedFlags = enableTemporaryClickPassThroughAt(
             cursorX = dispatcher.cursorScreenX,
@@ -2683,23 +2757,23 @@ class FloatingOverlayService :
             includeHoldingControls = true
         )
         // Safety watchdog fallback; deterministic restoration happens when onMouseClickPassThroughComplete fires.
-        mainHandler.postDelayed(restoreVisibleBgTouchableRunnable, 220L)
+        mainHandler.postDelayed(restoreMbBgTouchableRunnable, 220L)
 
         val injectDelayMs = if (changedFlags) computePassThroughCommitDelayMs() else 0L
         mainHandler.postDelayed({
-            if (!isDestroyed && (isVisibleCursorModeActive() || isTouchDragCameraModeActive())) {
+            if (!isDestroyed && isTouchDragCameraModeActive()) {
                 PojavControlApp.from(this).container.inputDispatcher.sendMouseClickPulse(
                     code = code,
                     sourceTag = sourceTag
                 )
             } else {
-                restoreVisibleCursorBgAfterClick()
+                restoreMbCursorBgAfterClick()
             }
         }, injectDelayMs)
     }
 
     private fun handleVirtualCursorHoldButton(code: Int, pressed: Boolean, sourceTag: String) {
-        if (isDestroyed || (!isVisibleCursorModeActive() && !isTouchDragCameraModeActive())) {
+        if (isDestroyed || !isTouchDragCameraModeActive()) {
             if (!pressed && code == MouseKeyCodes.MOUSE_RMB) mbRightClickHoldActive = false
             return
         }
@@ -2737,11 +2811,11 @@ class FloatingOverlayService :
         )
     }
 
-    private fun restoreVisibleCursorBgAfterClick() {
-        mainHandler.removeCallbacks(restoreVisibleBgTouchableRunnable)
-        visibleClickPassThroughActive = false
+    private fun restoreMbCursorBgAfterClick() {
+        mainHandler.removeCallbacks(restoreMbBgTouchableRunnable)
+        mbClickPassThroughActive = false
         restoreTemporaryClickPassThroughWindows()
-        if (isDestroyed || !shouldShowVirtualCursor()) return
+        if (isDestroyed || !shouldShowVirtualCursor() || isMcCursorModeActive()) return
         val bgView = virtualCursorBgView ?: return
         val bgParams = virtualCursorBgParams ?: return
         if (isVirtualCursorBgPassThrough ||
@@ -2762,11 +2836,9 @@ class FloatingOverlayService :
         val cy = dispatcher.cursorScreenY
 
         if (isDownOrClick) {
-            mainHandler.removeCallbacks(restoreVisibleBgTouchableRunnable)
-            visibleClickPassThroughActive = true
-            // Extended watchdog fallback so M-C/M-B left- and right-click hold-drags aren't cut short;
-            // deterministic restoration fires immediately in onMouseClickPassThroughComplete on ACTION_UP.
-            mainHandler.postDelayed(restoreVisibleBgTouchableRunnable, 1200L)
+            mainHandler.removeCallbacks(restoreMbBgTouchableRunnable)
+            mbClickPassThroughActive = true
+            mainHandler.postDelayed(restoreMbBgTouchableRunnable, 1200L)
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 val changed = enableTemporaryClickPassThroughAt(
                     cursorX = cx,
@@ -2799,8 +2871,8 @@ class FloatingOverlayService :
                 }
             }
         } else {
-            mainHandler.removeCallbacks(restoreVisibleBgTouchableRunnable)
-            mainHandler.postDelayed(restoreVisibleBgTouchableRunnable, 36L)
+            mainHandler.removeCallbacks(restoreMbBgTouchableRunnable)
+            mainHandler.postDelayed(restoreMbBgTouchableRunnable, 36L)
             return 0L
         }
     }
@@ -2869,7 +2941,7 @@ class FloatingOverlayService :
 
     private fun restoreCameraBgAfterTouchDown() {
         cameraTouchPassThroughActive = false
-        if (isDestroyed || !shouldShowVirtualCursor() || visibleClickPassThroughActive) return
+        if (isDestroyed || !shouldShowVirtualCursor() || isMcCursorModeActive() || mbClickPassThroughActive) return
         val bgView = virtualCursorBgView ?: return
         val bgParams = virtualCursorBgParams ?: return
         if (isVirtualCursorBgPassThrough ||
@@ -2903,6 +2975,7 @@ class FloatingOverlayService :
         if (ptrOverlay != null) {
             ptrOverlay.updateCursorPosition(clampedX, clampedY)
         }
+        mcCursorController?.onScreenDimensionsChanged(sw, sh)
     }
 
     private fun detachVirtualMouseWindows() {
@@ -2910,12 +2983,13 @@ class FloatingOverlayService :
         mbSecondaryRmbDragging = false
         mbRightClickHoldActive = false
         deactivateCameraTouchDragSession()
-        mainHandler.removeCallbacks(restoreVisibleBgTouchableRunnable)
+        mainHandler.removeCallbacks(restoreMbBgTouchableRunnable)
         mainHandler.removeCallbacks(restoreCameraBgTouchableRunnable)
         isVirtualCursorBgPassThrough = true
         isVisibleCursorBgShrunk = false
-        visibleClickPassThroughActive = false
+        mbClickPassThroughActive = false
         cameraTouchPassThroughActive = false
+        mcCursorController?.deactivate()
 
         safeRemoveView(virtualCursorPointerOverlay)
         virtualCursorPointerOverlay = null
@@ -3100,6 +3174,7 @@ class FloatingOverlayService :
                         )
                         settingsFlowState.value = updated
                         virtualCursorBgView?.let { applySurfaceMotionConfig(it, updated) }
+                        applyMcMotionConfig(updated)
                     },
                     onUpdateAcceleration = { enabled, strength, smoothing ->
                         val cleanStrength = ((strength.coerceIn(0f, 2f) * 20f).roundToInt() / 20f).coerceIn(0f, 2f)
@@ -3111,6 +3186,7 @@ class FloatingOverlayService :
                         )
                         settingsFlowState.value = updated
                         virtualCursorBgView?.let { applySurfaceMotionConfig(it, updated) }
+                        applyMcMotionConfig(updated)
                         serviceScope.launch {
                             appContainer.settingsRepository.updateMouseAcceleration(
                                 enabled = enabled,
@@ -3680,7 +3756,7 @@ class FloatingOverlayService :
         dispatcher.onRestoreCameraTouchPassThrough = null
         dispatcher.onToggleVirtualCursor = null
         dispatcher.onKeyboardRequiresShizukuWarning = null
-        dispatcher.isVisibleCursorActive = false
+        wireMcInputInterceptors(dispatcher, active = false)
         dispatcher.universalTouchDragEnabled = false
         dispatcher.suppressMouseEventsForTouchCamera = false
         dispatcher.releaseAllAndAwait(timeoutMs = 180L)
@@ -3694,6 +3770,8 @@ class FloatingOverlayService :
         dismissActiveModal()
         detachToolbarWindow()
         detachVirtualMouseWindows()
+        mcCursorController?.destroy()
+        mcCursorController = null
         clearControlWindows()
         detachCursorModeToggle()
         detachToggleBall()

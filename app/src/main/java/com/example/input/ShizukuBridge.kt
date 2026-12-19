@@ -15,6 +15,9 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import com.example.BuildConfig
+import com.example.overlay.mc.McCursorProtocol
+import com.example.overlay.mc.McMouseEventSpec
+import com.example.overlay.mc.McMouseStateMachine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -112,6 +115,19 @@ class ShizukuBridge(private val context: Context) {
     private val bindLock = Any()
     private val mouseLock = Any()
     private val mbCameraMouseLock = Any()
+    private val mcMouseLock = Any()
+    private val mcStateMachine = McMouseStateMachine()
+    private val mcPointerProps = arrayOf(
+        MotionEvent.PointerProperties().apply {
+            id = McCursorProtocol.MC_POINTER_ID
+            toolType = MotionEvent.TOOL_TYPE_MOUSE
+        }
+    )
+    private val mcPointerCoords = arrayOf(
+        MotionEvent.PointerCoords().apply {
+            size = 0f
+        }
+    )
     private val cameraTouchLock = Any()
     private val keyEventFactory = KeyEventMetadata.HardwareKeyEventFactory()
     private var cameraPointerActive: Boolean = false
@@ -2320,6 +2336,147 @@ class ShizukuBridge(private val context: Context) {
         }
         runCatching {
             virtualTouchDispatcher.releaseAllPointers(now) { invokeBinderInject(binderInj, it) }
+        }
+        synchronized(mcMouseLock) {
+            val specs = mcStateMachine.planReset(now)
+            for (spec in specs) {
+                runCatching { dispatchBinderMcSpecLocked(binderInj, spec) }
+            }
+        }
+    }
+
+    // ==================== ISOLATED M-C AUTHENTIC MOUSE CURSOR (pointerId = 3) ====================
+
+    fun mcMouseMove(x: Float, y: Float, dx: Float, dy: Float): Boolean {
+        val svc = remoteService
+        if (svc != null) {
+            val ok = try {
+                svc.mcMouseMove(x, y, dx, dy)
+            } catch (_: Throwable) {
+                remoteService = null
+                scheduleAutoReconnect("UserService lost during mcMouseMove")
+                false
+            }
+            if (ok) return true
+        }
+        val binder = directBinderInjector ?: createDirectBinderInjector()?.also { directBinderInjector = it } ?: return false
+        return synchronized(mcMouseLock) {
+            val specs = mcStateMachine.planMove(x, y, dx, dy, SystemClock.uptimeMillis())
+            var allOk = specs.isNotEmpty()
+            for (spec in specs) {
+                if (!dispatchBinderMcSpecLocked(binder, spec)) {
+                    allOk = false
+                }
+            }
+            allOk
+        }
+    }
+
+    fun mcMouseButton(button: Int, pressed: Boolean, x: Float, y: Float): Boolean {
+        val svc = remoteService
+        if (svc != null) {
+            val ok = try {
+                svc.mcMouseButton(button, pressed, x, y)
+            } catch (_: Throwable) {
+                remoteService = null
+                scheduleAutoReconnect("UserService lost during mcMouseButton")
+                false
+            }
+            if (ok) return true
+        }
+        val binder = directBinderInjector ?: createDirectBinderInjector()?.also { directBinderInjector = it } ?: return false
+        return synchronized(mcMouseLock) {
+            val specs = mcStateMachine.planButton(button, pressed, x, y, SystemClock.uptimeMillis())
+            if (specs.isEmpty()) return true
+            var allOk = true
+            for (spec in specs) {
+                val ok = dispatchBinderMcSpecLocked(binder, spec)
+                if (!ok) {
+                    allOk = false
+                    if (pressed && (spec.action == MotionEvent.ACTION_DOWN || spec.action == MotionEvent.ACTION_BUTTON_PRESS)) {
+                        mcStateMachine.rollbackLastFailedDown()
+                        break
+                    }
+                }
+            }
+            allOk
+        }
+    }
+
+    fun mcMouseScroll(x: Float, y: Float, vScroll: Float): Boolean {
+        val svc = remoteService
+        if (svc != null) {
+            val ok = try {
+                svc.mcMouseScroll(x, y, vScroll)
+            } catch (_: Throwable) {
+                remoteService = null
+                scheduleAutoReconnect("UserService lost during mcMouseScroll")
+                false
+            }
+            if (ok) return true
+        }
+        val binder = directBinderInjector ?: createDirectBinderInjector()?.also { directBinderInjector = it } ?: return false
+        return synchronized(mcMouseLock) {
+            val spec = mcStateMachine.planScroll(x, y, vScroll, SystemClock.uptimeMillis()) ?: return false
+            dispatchBinderMcSpecLocked(binder, spec)
+        }
+    }
+
+    fun mcMouseReset() {
+        val svc = remoteService
+        if (svc != null) {
+            runCatching { svc.mcMouseReset() }
+        }
+        val binder = directBinderInjector
+        synchronized(mcMouseLock) {
+            val specs = mcStateMachine.planReset(SystemClock.uptimeMillis())
+            if (binder != null) {
+                for (spec in specs) {
+                    runCatching { dispatchBinderMcSpecLocked(binder, spec) }
+                }
+            }
+        }
+    }
+
+    private fun dispatchBinderMcSpecLocked(injector: BinderInjector, spec: McMouseEventSpec): Boolean {
+        val prop = mcPointerProps[0]
+        prop.id = spec.pointerId
+        prop.toolType = spec.toolType
+
+        val coords = mcPointerCoords[0]
+        coords.clear()
+        coords.x = spec.x
+        coords.y = spec.y
+        coords.pressure = spec.pressure
+        coords.size = 0f
+        if (spec.relX != 0f) coords.setAxisValue(MotionEvent.AXIS_RELATIVE_X, spec.relX)
+        if (spec.relY != 0f) coords.setAxisValue(MotionEvent.AXIS_RELATIVE_Y, spec.relY)
+        if (spec.vScroll != 0f) coords.setAxisValue(MotionEvent.AXIS_VSCROLL, spec.vScroll)
+
+        val event = MotionEvent.obtain(
+            spec.downTime,
+            spec.eventTime,
+            spec.action,
+            1,
+            mcPointerProps,
+            mcPointerCoords,
+            0,
+            spec.buttonState,
+            1f,
+            1f,
+            McCursorProtocol.MC_DEVICE_ID,
+            0,
+            spec.source,
+            0
+        )
+        applyDefaultDisplayId(event)
+        if (spec.actionButton != 0) {
+            runCatching { setActionButtonMethod?.invoke(event, spec.actionButton) }
+        }
+        return try {
+            invokeBinderInject(injector, event)
+        } finally {
+            event.recycle()
         }
     }
 

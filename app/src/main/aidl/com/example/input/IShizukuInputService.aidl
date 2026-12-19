@@ -33,6 +33,10 @@ interface IShizukuInputService {
     boolean injectMbTouchMove(int pointerId, float x, float y);
     boolean injectMbTouchUp(int pointerId, float x, float y);
     boolean releaseMbPointers();
+    boolean mcMouseMove(float x, float y, float dx, float dy);
+    boolean mcMouseButton(int button, boolean pressed, float x, float y);
+    boolean mcMouseScroll(float x, float y, float vScroll);
+    void mcMouseReset();
     boolean setVirtualKeyboardEnabled(boolean enabled);
     void releaseAllInputs();
     String getInjectorStatus();

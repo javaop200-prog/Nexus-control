@@ -10,6 +10,9 @@ import android.view.InputEvent
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
+import com.example.overlay.mc.McCursorProtocol
+import com.example.overlay.mc.McMouseEventSpec
+import com.example.overlay.mc.McMouseStateMachine
 import java.lang.reflect.Method
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.system.exitProcess
@@ -103,6 +106,21 @@ class ShizukuInputUserService(
         }
     )
     private val mbCameraPointerCoords = arrayOf(
+        MotionEvent.PointerCoords().apply {
+            size = 0f
+        }
+    )
+
+    // Isolated M-C Authentic Virtual Mouse state (SOURCE_MOUSE + TOOL_TYPE_MOUSE, pointerId = 3)
+    private val mcMouseLock = Any()
+    private val mcStateMachine = McMouseStateMachine()
+    private val mcPointerProps = arrayOf(
+        MotionEvent.PointerProperties().apply {
+            id = McCursorProtocol.MC_POINTER_ID
+            toolType = MotionEvent.TOOL_TYPE_MOUSE
+        }
+    )
+    private val mcPointerCoords = arrayOf(
         MotionEvent.PointerCoords().apply {
             size = 0f
         }
@@ -1318,6 +1336,101 @@ class ShizukuInputUserService(
         }
         runCatching {
             virtualTouchDispatcher.releaseAllPointers(now) { injectEventWithRetry(it) }
+        }
+        runCatching {
+            mcMouseReset()
+        }
+    }
+
+    // ==================== ISOLATED M-C AUTHENTIC MOUSE CURSOR (pointerId = 3) ====================
+
+    override fun mcMouseMove(x: Float, y: Float, dx: Float, dy: Float): Boolean {
+        return synchronized(mcMouseLock) {
+            val specs = mcStateMachine.planMove(x, y, dx, dy, SystemClock.uptimeMillis())
+            var allOk = specs.isNotEmpty()
+            for (spec in specs) {
+                if (!dispatchMcSpecLocked(spec)) {
+                    allOk = false
+                }
+            }
+            allOk
+        }
+    }
+
+    override fun mcMouseButton(button: Int, pressed: Boolean, x: Float, y: Float): Boolean {
+        return synchronized(mcMouseLock) {
+            val specs = mcStateMachine.planButton(button, pressed, x, y, SystemClock.uptimeMillis())
+            if (specs.isEmpty()) return true
+            var allOk = true
+            for (spec in specs) {
+                val ok = dispatchMcSpecLocked(spec)
+                if (!ok) {
+                    allOk = false
+                    if (pressed && (spec.action == MotionEvent.ACTION_DOWN || spec.action == MotionEvent.ACTION_BUTTON_PRESS)) {
+                        mcStateMachine.rollbackLastFailedDown()
+                        break
+                    }
+                }
+            }
+            allOk
+        }
+    }
+
+    override fun mcMouseScroll(x: Float, y: Float, vScroll: Float): Boolean {
+        return synchronized(mcMouseLock) {
+            val spec = mcStateMachine.planScroll(x, y, vScroll, SystemClock.uptimeMillis()) ?: return false
+            dispatchMcSpecLocked(spec)
+        }
+    }
+
+    override fun mcMouseReset() {
+        synchronized(mcMouseLock) {
+            val specs = mcStateMachine.planReset(SystemClock.uptimeMillis())
+            for (spec in specs) {
+                runCatching { dispatchMcSpecLocked(spec) }
+            }
+        }
+    }
+
+    private fun dispatchMcSpecLocked(spec: McMouseEventSpec): Boolean {
+        val prop = mcPointerProps[0]
+        prop.id = spec.pointerId
+        prop.toolType = spec.toolType
+
+        val coords = mcPointerCoords[0]
+        coords.clear()
+        coords.x = spec.x
+        coords.y = spec.y
+        coords.pressure = spec.pressure
+        coords.size = 0f
+        if (spec.relX != 0f) coords.setAxisValue(MotionEvent.AXIS_RELATIVE_X, spec.relX)
+        if (spec.relY != 0f) coords.setAxisValue(MotionEvent.AXIS_RELATIVE_Y, spec.relY)
+        if (spec.vScroll != 0f) coords.setAxisValue(MotionEvent.AXIS_VSCROLL, spec.vScroll)
+
+        val event = MotionEvent.obtain(
+            spec.downTime,
+            spec.eventTime,
+            spec.action,
+            1,
+            mcPointerProps,
+            mcPointerCoords,
+            0,
+            spec.buttonState,
+            1f,
+            1f,
+            McCursorProtocol.MC_DEVICE_ID,
+            0,
+            spec.source,
+            0
+        )
+        applyDefaultDisplayId(event)
+        if (spec.actionButton != 0) {
+            runCatching { setActionButtonMethod?.invoke(event, spec.actionButton) }
+        }
+        return try {
+            injectEventWithRetry(event)
+        } finally {
+            event.recycle()
         }
     }
 
