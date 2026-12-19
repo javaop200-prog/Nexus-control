@@ -6,7 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.DeadObjectException
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
@@ -202,10 +204,76 @@ class ShizukuBridge(private val context: Context) {
             .version(BuildConfig.VERSION_CODE)
     }
 
+    @Volatile
+    private var linkedRemoteBinder: IBinder? = null
+
+    private val remoteDeathRecipient = IBinder.DeathRecipient {
+        unlinkRemoteBinderLocked()
+        remoteService = null
+        isBindingInFlight = false
+        _diagnostics.update {
+            it.copy(
+                activeChannel = "UserService binder died",
+                lastError = "Shizuku UserService exited unexpectedly"
+            )
+        }
+        bridgeScope.launch {
+            updateConnectionState()
+            if (overlaySessionActive) {
+                scheduleAutoReconnect("UserService binder died")
+            }
+        }
+    }
+
+    private fun linkRemoteBinder(binder: IBinder) {
+        synchronized(bindLock) {
+            if (linkedRemoteBinder === binder) return
+            unlinkRemoteBinderLocked()
+            runCatching {
+                binder.linkToDeath(remoteDeathRecipient, 0)
+                linkedRemoteBinder = binder
+            }
+        }
+    }
+
+    private fun unlinkRemoteBinderLocked() {
+        val prev = linkedRemoteBinder ?: return
+        linkedRemoteBinder = null
+        runCatching { prev.unlinkToDeath(remoteDeathRecipient, 0) }
+    }
+
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             isBindingInFlight = false
-            if (service != null && service.pingBinder()) {
+            if (service == null) {
+                synchronized(bindLock) { unlinkRemoteBinderLocked() }
+                remoteService = null
+                _diagnostics.update { it.copy(lastError = "UserService returned null binder") }
+                bridgeScope.launch {
+                    updateConnectionState()
+                    if (overlaySessionActive) {
+                        scheduleAutoReconnect("Null UserService binder")
+                    }
+                }
+                return
+            }
+
+            // Perform binder ping, linkToDeath, and initial AIDL probes off the Main thread
+            // so a stalling UserService process can never freeze or ANR the UI.
+            bridgeScope.launch {
+                val alive = runCatching { service.pingBinder() }.getOrDefault(false)
+                if (!alive) {
+                    synchronized(bindLock) { unlinkRemoteBinderLocked() }
+                    remoteService = null
+                    _diagnostics.update { it.copy(lastError = "UserService returned dead binder") }
+                    updateConnectionState()
+                    if (overlaySessionActive) {
+                        scheduleAutoReconnect("Dead UserService binder")
+                    }
+                    return@launch
+                }
+
+                linkRemoteBinder(service)
                 val proxy = IShizukuInputService.Stub.asInterface(service)
                 val injectorReady = runCatching { proxy.ping() }.getOrDefault(false)
                 val channelDesc = runCatching { proxy.injectorStatus }.getOrNull()
@@ -226,16 +294,14 @@ class ShizukuBridge(private val context: Context) {
                     // Enable virtual USB HID keyboard ONLY when overlay Play Mode is actively running;
                     // otherwise explicitly ensure it stays disabled so system IME soft keyboard works.
                     val shouldEnableVk = overlaySessionActive && virtualKeyboardRequested
-                    bridgeScope.launch {
-                        runCatching { proxy.setVirtualKeyboardEnabled(shouldEnableVk) }
-                        if (shouldEnableVk) {
-                            delay(250L)
-                        }
-                        val refreshed = runCatching { proxy.injectorStatus }.getOrNull()
-                        if (!refreshed.isNullOrBlank() && remoteService === proxy) {
-                            remoteChannelLabel = "UserService ($refreshed)"
-                            updateConnectionState()
-                        }
+                    runCatching { proxy.setVirtualKeyboardEnabled(shouldEnableVk) }
+                    if (shouldEnableVk) {
+                        delay(250L)
+                    }
+                    val refreshed = runCatching { proxy.injectorStatus }.getOrNull()
+                    if (!refreshed.isNullOrBlank() && remoteService === proxy) {
+                        remoteChannelLabel = "UserService ($refreshed)"
+                        updateConnectionState()
                     }
                 } else {
                     remoteService = proxy
@@ -247,41 +313,43 @@ class ShizukuBridge(private val context: Context) {
                     }
                     updateConnectionState()
                 }
-            } else {
-                remoteService = null
-                _diagnostics.update { it.copy(lastError = "UserService returned dead binder") }
-                updateConnectionState()
-                if (overlaySessionActive) {
-                    scheduleAutoReconnect("Dead UserService binder")
-                }
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            synchronized(bindLock) { unlinkRemoteBinderLocked() }
             isBindingInFlight = false
             remoteService = null
-            updateConnectionState()
-            if (overlaySessionActive) {
-                scheduleAutoReconnect("UserService disconnected")
+            bridgeScope.launch {
+                updateConnectionState()
+                if (overlaySessionActive) {
+                    scheduleAutoReconnect("UserService disconnected")
+                }
             }
         }
 
         override fun onBindingDied(name: ComponentName?) {
+            synchronized(bindLock) { unlinkRemoteBinderLocked() }
             isBindingInFlight = false
             remoteService = null
-            updateConnectionState()
-            if (overlaySessionActive) {
-                scheduleAutoReconnect("UserService binding died")
+            bridgeScope.launch {
+                updateConnectionState()
+                if (overlaySessionActive) {
+                    scheduleAutoReconnect("UserService binding died")
+                }
             }
         }
 
         override fun onNullBinding(name: ComponentName?) {
+            synchronized(bindLock) { unlinkRemoteBinderLocked() }
             isBindingInFlight = false
             remoteService = null
             _diagnostics.update { it.copy(lastError = "Shizuku returned null UserService binding") }
-            updateConnectionState()
-            if (overlaySessionActive) {
-                scheduleAutoReconnect("Null UserService binding")
+            bridgeScope.launch {
+                updateConnectionState()
+                if (overlaySessionActive) {
+                    scheduleAutoReconnect("Null UserService binding")
+                }
             }
         }
     }
@@ -599,6 +667,7 @@ class ShizukuBridge(private val context: Context) {
         cancelAutoReconnect()
 
         val (svcToTearDown, binderInjToRelease) = synchronized(bindLock) {
+            unlinkRemoteBinderLocked()
             isBindingInFlight = false
             val currentSvc = remoteService
             val currentBinder = directBinderInjector
@@ -636,7 +705,8 @@ class ShizukuBridge(private val context: Context) {
             isDaemon = true
             start()
         }
-        if (awaitTeardownMs > 0L) {
+        // Never block the Main UI thread waiting on remote binder teardown.
+        if (awaitTeardownMs > 0L && Looper.myLooper() != Looper.getMainLooper()) {
             runCatching { teardownThread.join(awaitTeardownMs) }
         }
 
@@ -676,10 +746,8 @@ class ShizukuBridge(private val context: Context) {
     private fun bindUserServiceInternal(forceRebind: Boolean) {
         synchronized(bindLock) {
             if (isBindingInFlight && !forceRebind) return
-            val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
-            val granted = binderAlive && runCatching {
-                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-            }.getOrDefault(false)
+            val binderAlive = safePingBinder()
+            val granted = binderAlive && safeHasPermission()
             if (!granted) return
 
             if (forceRebind) {
@@ -711,10 +779,8 @@ class ShizukuBridge(private val context: Context) {
     }
 
     private fun scheduleAutoReconnect(reason: String) {
-        val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
-        val granted = binderAlive && runCatching {
-            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        }.getOrDefault(false)
+        val binderAlive = safePingBinder()
+        val granted = binderAlive && safeHasPermission()
         if (!granted) return
 
         if (reconnectJob?.isActive == true) return
@@ -735,9 +801,7 @@ class ShizukuBridge(private val context: Context) {
                     updateConnectionState()
                     return@launch
                 }
-                val stillReady = runCatching {
-                    Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-                }.getOrDefault(false)
+                val stillReady = safePingBinder() && safeHasPermission()
                 if (!stillReady) {
                     _diagnostics.update { it.copy(isReconnecting = false) }
                     refreshStatus()
@@ -771,10 +835,8 @@ class ShizukuBridge(private val context: Context) {
 
     private fun updateConnectionState() {
         val installed = isShizukuAppInstalled()
-        val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
-        val granted = binderAlive && runCatching {
-            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        }.getOrDefault(false)
+        val binderAlive = safePingBinder()
+        val granted = binderAlive && safeHasPermission()
 
         if (!binderAlive) {
             _status.value = ShizukuStatus.UNAVAILABLE
@@ -841,9 +903,7 @@ class ShizukuBridge(private val context: Context) {
             return _status.value == ShizukuStatus.CONNECTED || _status.value == ShizukuStatus.CONNECTING
         }
         lastBinderProbeMs = now
-        val aliveAndGranted = runCatching {
-            Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        }.getOrDefault(false)
+        val aliveAndGranted = safePingBinder() && safeHasPermission()
         if (aliveAndGranted) {
             if (!isUserServiceAlive() && !isBindingInFlight) {
                 initializeChannels(forceRebind = false)
@@ -857,9 +917,7 @@ class ShizukuBridge(private val context: Context) {
         if (_status.value == ShizukuStatus.CONNECTED && (isUserServiceAlive() || directBinderInjector != null)) {
             return true
         }
-        val alive = runCatching {
-            Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        }.getOrDefault(false)
+        val alive = safePingBinder() && safeHasPermission()
         if (alive) {
             initializeChannels(forceRebind = false)
             return isUserServiceAlive() || directBinderInjector != null
@@ -1614,8 +1672,16 @@ class ShizukuBridge(private val context: Context) {
                 injector.method.invoke(injector.iInputManager, event, INJECT_INPUT_EVENT_MODE_ASYNC)
             }
             (res as? Boolean) ?: true
-        }.onFailure {
-            directBinderInjector = null
+        }.onFailure { err ->
+            val root = err.cause ?: err
+            val fatal = root is DeadObjectException ||
+                root is SecurityException ||
+                root is IllegalArgumentException ||
+                root is NoSuchMethodException ||
+                root is NullPointerException
+            if (fatal) {
+                directBinderInjector = null
+            }
         }.getOrDefault(false)
     }
 
@@ -2046,11 +2112,15 @@ class ShizukuBridge(private val context: Context) {
     }
 
     private fun clearConnections(unbindRemote: Boolean) {
-        val svc = remoteService
-        val binderInj = directBinderInjector
-        remoteService = null
-        directBinderInjector = null
-        isBindingInFlight = false
+        val (svc, binderInj) = synchronized(bindLock) {
+            unlinkRemoteBinderLocked()
+            val prevSvc = remoteService
+            val prevBinder = directBinderInjector
+            remoteService = null
+            directBinderInjector = null
+            isBindingInFlight = false
+            prevSvc to prevBinder
+        }
         if (svc != null) {
             runCatching { svc.releaseAllInputs() }
             runCatching { svc.setVirtualKeyboardEnabled(false) }

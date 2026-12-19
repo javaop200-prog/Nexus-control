@@ -227,13 +227,25 @@ class ControlAccessibilityService : AccessibilityService() {
         anchorX: Float,
         anchorY: Float,
         minX: Float = 1f,
-        maxX: Float = (resources.displayMetrics.widthPixels - 2).coerceAtLeast(2).toFloat(),
+        maxX: Float = Float.NaN,
         minY: Float = 1f,
-        maxY: Float = (resources.displayMetrics.heightPixels - 2).coerceAtLeast(2).toFloat()
+        maxY: Float = Float.NaN
     ): Boolean {
+        val (safeMaxX, safeMaxY) = try {
+            val dm = resources?.displayMetrics ?: return false
+            val rx = if (maxX.isFinite()) maxX else (dm.widthPixels - 2).coerceAtLeast(2).toFloat()
+            val ry = if (maxY.isFinite()) maxY else (dm.heightPixels - 2).coerceAtLeast(2).toFloat()
+            rx to ry
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Display metrics unavailable in startCameraTouchDrag: ${e.message}")
+            return false
+        } catch (e: NullPointerException) {
+            Log.w(TAG, "Display metrics null in startCameraTouchDrag: ${e.message}")
+            return false
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             synchronized(cameraDragLock) {
-                if (!clampBoundsToDisplay(anchorX, anchorY, minX, maxX, minY, maxY)) return false
+                if (!clampBoundsToDisplay(anchorX, anchorY, minX, safeMaxX, minY, safeMaxY)) return false
                 cameraDragDesiredActive = true
                 camCurX = camAnchorX
                 camCurY = camAnchorY
@@ -241,7 +253,7 @@ class ControlAccessibilityService : AccessibilityService() {
             return true
         }
         synchronized(cameraDragLock) {
-            if (!clampBoundsToDisplay(anchorX, anchorY, minX, maxX, minY, maxY)) return false
+            if (!clampBoundsToDisplay(anchorX, anchorY, minX, safeMaxX, minY, safeMaxY)) return false
             cameraDragDesiredActive = true
             pendingStopUp = false
             return drainCameraDragLocked()

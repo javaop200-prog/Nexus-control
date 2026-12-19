@@ -352,6 +352,7 @@ class McCursorEngine(
         resetAndAwait(160L)
         released = true
         workerHandler.removeCallbacksAndMessages(null)
+        mainHandler.removeCallbacksAndMessages(null)
         workerThread.quitSafely()
     }
 

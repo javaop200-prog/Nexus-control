@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import com.example.PojavControlApp
 import com.example.R
+import com.example.util.PermissionGuards
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -30,7 +31,11 @@ class JsonFileBridgeActivity : ComponentActivity() {
             finish()
             return@registerForActivityResult
         }
-        val appContainer = PojavControlApp.from(this).container
+        val appContainer = PermissionGuards.safeAppContainer(this)
+        if (appContainer == null) {
+            finish()
+            return@registerForActivityResult
+        }
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 val displayName = resolveDocumentName(uri)
@@ -86,15 +91,25 @@ class JsonFileBridgeActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val mode = intent.getStringExtra(EXTRA_MODE) ?: MODE_IMPORT
-        if (mode == MODE_EXPORT) {
-            exportJsonPayload = intent.getStringExtra(EXTRA_JSON_PAYLOAD).orEmpty()
-            val safeName = (intent.getStringExtra(EXTRA_PROFILE_NAME) ?: "profile")
-                .replace(Regex("[^a-zA-Z0-9_-]"), "_")
-                .lowercase()
-            createDocumentLauncher.launch("nexus_control_${safeName}.json")
-        } else {
-            openDocumentLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+        val safeIntent = intent
+        if (safeIntent == null) {
+            finish()
+            return
+        }
+        val mode = safeIntent.getStringExtra(EXTRA_MODE) ?: MODE_IMPORT
+        try {
+            if (mode == MODE_EXPORT) {
+                exportJsonPayload = safeIntent.getStringExtra(EXTRA_JSON_PAYLOAD).orEmpty()
+                val safeName = (safeIntent.getStringExtra(EXTRA_PROFILE_NAME) ?: "profile")
+                    .replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                    .lowercase()
+                createDocumentLauncher.launch("nexus_control_${safeName}.json")
+            } else {
+                openDocumentLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+            }
+        } catch (e: RuntimeException) {
+            Toast.makeText(this, "File picker unavailable on this device", Toast.LENGTH_SHORT).show()
+            finish()
         }
     }
 

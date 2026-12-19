@@ -748,7 +748,8 @@ fun OverlayHudCanvas(
         }
 
         // Live drag coordinate badge in Edit Mode
-        if (isEditMode && draggingCoordsLabel != null) {
+        val coordsLabel = draggingCoordsLabel
+        if (isEditMode && coordsLabel != null) {
             Surface(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -758,7 +759,7 @@ fun OverlayHudCanvas(
                 border = BorderStroke(1.dp, MintCyan)
             ) {
                 Text(
-                    text = draggingCoordsLabel!!,
+                    text = coordsLabel,
                     fontFamily = JetBrainsMonoFamily,
                     fontSize = 11.sp,
                     color = MintCyan,

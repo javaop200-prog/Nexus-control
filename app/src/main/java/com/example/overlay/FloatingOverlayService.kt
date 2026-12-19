@@ -389,7 +389,7 @@ class FloatingOverlayService :
             if (w != lastScreenWidthPx || h != lastScreenHeightPx) {
                 lastScreenWidthPx = w
                 lastScreenHeightPx = h
-                PojavControlApp.from(this@FloatingOverlayService).container.inputDispatcher.syncScreenCenter(w, h)
+                PermissionGuards.safeAppContainer(this@FloatingOverlayService)?.inputDispatcher?.syncScreenCenter(w, h)
                 dismissQuickMenu()
                 val rebuilt = rebuildControlWindows()
                 reclampToggleBall()
@@ -428,38 +428,9 @@ class FloatingOverlayService :
         }
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            performFullShutdownCleanup()
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        if (!PermissionGuards.safeCanDrawOverlays(this)) {
-            reportWarning("Overlay permission missing — grant 'Display over other apps' to start")
-            performFullShutdownCleanup()
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        val appContainer = PermissionGuards.safeAppContainer(this)
-        if (appContainer == null) {
-            reportWarning("App state not initialized yet — reopen Nexus Control and retry")
-            performFullShutdownCleanup()
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        if (!::windowManager.isInitialized || !::displayManager.isInitialized) {
-            reportWarning("Overlay window manager unavailable — restart Nexus Control")
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        isDestroyed = false
-        hasPerformedShutdownCleanup = false
-
-        val promoted = try {
+    private fun tryPromoteToForeground(): Boolean {
+        return try {
+            createNotificationChannel()
             val notification = buildNotification()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 ServiceCompat.startForeground(
@@ -485,11 +456,49 @@ class FloatingOverlayService :
             reportWarning("Overlay notification failed to build — reopen Nexus Control")
             false
         }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            performFullShutdownCleanup()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        // Android 12–16 (API 31–36): always satisfy startForegroundService() contract BEFORE
+        // returning early with stopSelf(), preventing ForegroundServiceDidNotStartInTimeException.
+        val promoted = tryPromoteToForeground()
+
+        if (!PermissionGuards.safeCanDrawOverlays(this)) {
+            reportWarning("Overlay permission missing — grant 'Display over other apps' to start")
+            performFullShutdownCleanup()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val appContainer = PermissionGuards.safeAppContainer(this)
+        if (appContainer == null) {
+            reportWarning("App state not initialized yet — reopen Nexus Control and retry")
+            performFullShutdownCleanup()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!::windowManager.isInitialized || !::displayManager.isInitialized) {
+            reportWarning("Overlay window manager unavailable — restart Nexus Control")
+            performFullShutdownCleanup()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         if (!promoted) {
             performFullShutdownCleanup()
             stopSelf()
             return START_NOT_STICKY
         }
+
+        isDestroyed = false
+        hasPerformedShutdownCleanup = false
 
         clearWarning()
         val (w, h) = getScreenDimensionsPx()
@@ -553,12 +562,12 @@ class FloatingOverlayService :
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (isDestroyed) return
+        if (isDestroyed || !::windowManager.isInitialized || !::displayManager.isInitialized) return
         syncDisplayRefreshRate()
         val (w, h) = getScreenDimensionsPx()
         lastScreenWidthPx = w
         lastScreenHeightPx = h
-        PojavControlApp.from(this).container.inputDispatcher.syncScreenCenter(w, h)
+        PermissionGuards.safeAppContainer(this)?.inputDispatcher?.syncScreenCenter(w, h)
         dismissQuickMenu()
         val rebuilt = rebuildControlWindows()
         reclampToggleBall()
@@ -573,20 +582,24 @@ class FloatingOverlayService :
         val maxSupportedHz = DisplayRefreshOptimizer.resolveMaxRefreshRateHz(this)
         cachedMaxRefreshRateHz = maxSupportedHz
         val activeHz = runCatching {
-            displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.refreshRate
+            if (::displayManager.isInitialized) {
+                displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.refreshRate
+            } else null
         }.getOrNull()
             ?: runCatching {
-                @Suppress("DEPRECATION")
-                windowManager.defaultDisplay?.refreshRate
+                if (::windowManager.isInitialized) {
+                    @Suppress("DEPRECATION")
+                    windowManager.defaultDisplay?.refreshRate
+                } else null
             }.getOrNull()
             ?: maxSupportedHz
-        PojavControlApp.from(this).container.inputDispatcher.updateDisplayRefreshRate(maxOf(activeHz, maxSupportedHz))
+        PermissionGuards.safeAppContainer(this)?.inputDispatcher?.updateDisplayRefreshRate(maxOf(activeHz, maxSupportedHz))
     }
 
     private fun startObservingStateIfNeeded() {
         if (observersStarted) return
+        val appContainer = PermissionGuards.safeAppContainer(this) ?: return
         observersStarted = true
-        val appContainer = PojavControlApp.from(this).container
 
         serviceScope.launch {
             combine(
@@ -1319,8 +1332,7 @@ class FloatingOverlayService :
         parentDrawerId: String? = null
     ) {
         val params = createWrapContentOverlayParams(x = leftPx, y = topPx)
-        runCatching {
-            windowManager.addView(view, params)
+        if (safeAddView(view, params)) {
             controlWindows.add(
                 AttachedControlWindow(
                     control = control,
@@ -1757,6 +1769,7 @@ class FloatingOverlayService :
     }
 
     private fun ensureCursorModeToggleOnTop() {
+        if (isDestroyed || !PermissionGuards.safeCanDrawOverlays(this)) return
         val existing = cursorModeToggleView ?: return
         val existingParams = cursorModeToggleParams ?: return
         val settings = settingsFlowState.value
@@ -1766,9 +1779,8 @@ class FloatingOverlayService :
             return
         }
         pendingCursorModeLiftAfterDrag = false
-        runCatching { windowManager.removeViewImmediate(existing) }
-            .onFailure { runCatching { windowManager.removeView(existing) } }
-        runCatching { windowManager.addView(existing, existingParams) }
+        safeRemoveView(existing)
+        safeAddView(existing, existingParams)
     }
 
     private fun reclampCursorModeToggle() {
@@ -2905,10 +2917,9 @@ class FloatingOverlayService :
 
         val managed = ManagedComposeWindow(menuView, owner, menuParams)
         quickMenuWindow = managed
-        runCatching {
-            windowManager.addView(menuView, menuParams)
+        if (safeAddView(menuView, menuParams)) {
             owner.moveToResumed()
-        }.onFailure {
+        } else {
             owner.destroy()
             quickMenuWindow = null
         }
@@ -3007,11 +3018,10 @@ class FloatingOverlayService :
 
         val managed = ManagedComposeWindow(toolbarView, owner, params)
         toolbarWindow = managed
-        runCatching {
-            windowManager.addView(toolbarView, params)
+        if (safeAddView(toolbarView, params)) {
             owner.moveToResumed()
             ensureToggleBallOnTop()
-        }.onFailure {
+        } else {
             owner.destroy()
             toolbarWindow = null
         }
@@ -3053,11 +3063,10 @@ class FloatingOverlayService :
 
         val managed = ManagedComposeWindow(modalView, owner, params)
         activeModalWindow = managed
-        runCatching {
-            windowManager.addView(modalView, params)
+        if (safeAddView(modalView, params)) {
             owner.moveToResumed()
             modalView.requestFocus()
-        }.onFailure {
+        } else {
             owner.destroy()
             activeModalWindow = null
         }
@@ -3185,8 +3194,7 @@ class FloatingOverlayService :
     }
 
     private fun detachManagedComposeWindow(managed: ManagedComposeWindow) {
-        runCatching { windowManager.removeViewImmediate(managed.view) }
-            .onFailure { runCatching { windowManager.removeView(managed.view) } }
+        safeRemoveView(managed.view)
         managed.owner.destroy()
     }
 
@@ -3295,8 +3303,8 @@ class FloatingOverlayService :
                 description = getString(R.string.overlay_notification_channel_desc)
                 setShowBadge(false)
             }
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(channel)
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            runCatching { nm.createNotificationChannel(channel) }
         }
     }
 
@@ -3356,24 +3364,30 @@ class FloatingOverlayService :
 
         cancelAllBatchedLayoutUpdates()
         mainHandler.removeCallbacksAndMessages(null)
-        runCatching { displayManager.unregisterDisplayListener(displayListener) }
+        runCatching {
+            if (::displayManager.isInitialized) {
+                displayManager.unregisterDisplayListener(displayListener)
+            }
+        }
 
-        val appContainer = PojavControlApp.from(this).container
-        val dispatcher = appContainer.inputDispatcher
-        dispatcher.unobstructedPointResolver = null
-        dispatcher.mappedMouseButtonPointResolver = null
-        dispatcher.onPrepareMousePassThrough = null
-        dispatcher.onMouseClickPassThroughComplete = null
-        dispatcher.onPrepareCameraTouchDown = null
-        dispatcher.onRestoreCameraTouchPassThrough = null
-        dispatcher.onToggleVirtualCursor = null
-        dispatcher.onKeyboardRequiresShizukuWarning = null
-        wireMcInputInterceptors(dispatcher, active = false)
-        dispatcher.suppressMouseEventsForTouchCamera = false
-        dispatcher.releaseAllAndAwait(timeoutMs = 180L)
+        val appContainer = PermissionGuards.safeAppContainer(this)
+        if (appContainer != null) {
+            val dispatcher = appContainer.inputDispatcher
+            dispatcher.unobstructedPointResolver = null
+            dispatcher.mappedMouseButtonPointResolver = null
+            dispatcher.onPrepareMousePassThrough = null
+            dispatcher.onMouseClickPassThroughComplete = null
+            dispatcher.onPrepareCameraTouchDown = null
+            dispatcher.onRestoreCameraTouchPassThrough = null
+            dispatcher.onToggleVirtualCursor = null
+            dispatcher.onKeyboardRequiresShizukuWarning = null
+            wireMcInputInterceptors(dispatcher, active = false)
+            dispatcher.suppressMouseEventsForTouchCamera = false
+            dispatcher.releaseAllAndAwait(timeoutMs = 180L)
 
-        // Disconnect virtual USB HID keyboard & tear down Shizuku UserService session
-        appContainer.shizukuBridge.disconnectOverlaySession(awaitTeardownMs = 250L)
+            // Disconnect virtual USB HID keyboard & tear down Shizuku UserService session
+            appContainer.shizukuBridge.disconnectOverlaySession(awaitTeardownMs = 250L)
+        }
 
         restoreAllCursorHoverPassThroughControls()
         restoreTemporaryClickPassThroughWindows()

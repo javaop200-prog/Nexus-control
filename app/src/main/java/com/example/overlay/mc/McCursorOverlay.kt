@@ -555,6 +555,7 @@ class McTouchInputSurfaceView(
 
     override fun onDetachedFromWindow() {
         resetGestureState()
+        mainHandler.removeCallbacksAndMessages(null)
         super.onDetachedFromWindow()
     }
 
