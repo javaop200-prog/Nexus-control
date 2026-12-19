@@ -13,11 +13,22 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
+    val baseVersionCode = 1
+    val baseVersionName = "1.0"
+    val appVersionCode = providers.gradleProperty("versionCode")
+      .map { it.toIntOrNull()?.coerceAtLeast(1) ?: baseVersionCode }
+      .orElse(baseVersionCode)
+      .get()
+    val appVersionName = providers.gradleProperty("versionName")
+      .map { it.trim().ifEmpty { baseVersionName } }
+      .orElse(baseVersionName)
+      .get()
+
     applicationId = "com.aistudio.pojavcontrol.kxmpvq"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = appVersionCode
+    versionName = appVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

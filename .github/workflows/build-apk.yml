@@ -1,0 +1,135 @@
+name: Build Nexus Control Debug APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-debug-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-debug-apk:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Restore debug keystore
+        run: |
+          if [ -f debug.keystore.base64 ]; then
+            tr -d '[:space:]' < debug.keystore.base64 | base64 --decode > debug.keystore
+            echo "Restored debug.keystore from debug.keystore.base64"
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "Generated fallback debug.keystore"
+          fi
+          test -s debug.keystore
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT/cmdline-tools" ]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -n "$SDKMANAGER" ]; then
+              (set +o pipefail; yes | "$SDKMANAGER" --licenses >/dev/null 2>&1) || true
+              "$SDKMANAGER" "platforms;android-36.1" >/dev/null 2>&1 || true
+            fi
+          fi
+
+      - name: Compute next versionCode and versionName
+        id: version
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          BASE_CODE="$(grep -E 'val baseVersionCode[[:space:]]*=[[:space:]]*[0-9]+' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+' | head -n 1 || true)"
+          if [ -z "$BASE_CODE" ]; then
+            BASE_CODE="$(grep -E 'versionCode[[:space:]]*=[[:space:]]*[0-9]+' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+' | head -n 1 || true)"
+          fi
+          BASE_CODE="${BASE_CODE:-1}"
+
+          BASE_NAME="$(grep -E 'val baseVersionName[[:space:]]*=[[:space:]]*"[0-9]+(\.[0-9]+)*"' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+(\.[0-9]+)*' | head -n 1 || true)"
+          if [ -z "$BASE_NAME" ]; then
+            BASE_NAME="$(grep -E 'versionName[[:space:]]*=[[:space:]]*"[0-9]+(\.[0-9]+)*"' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+(\.[0-9]+)*' | head -n 1 || true)"
+          fi
+          BASE_NAME="${BASE_NAME:-1.0}"
+
+          MAJOR_MINOR="$(echo "$BASE_NAME" | awk -F. '{print $1 "." ($2 != "" ? $2 : "0")}')"
+          NEW_CODE=$((BASE_CODE + RUN_NUMBER))
+          NEW_NAME="${MAJOR_MINOR}.${NEW_CODE}"
+
+          echo "version_code=$NEW_CODE" >> "$GITHUB_OUTPUT"
+          echo "version_name=$NEW_NAME" >> "$GITHUB_OUTPUT"
+          echo "Base version: $BASE_NAME ($BASE_CODE) -> Next CI version: $NEW_NAME ($NEW_CODE)"
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x gradlew
+
+      - name: Build Debug APK
+        env:
+          NEXT_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          NEXT_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          ./gradlew :app:assembleDebug \
+            -PversionCode="$NEXT_VERSION_CODE" \
+            -PversionName="$NEXT_VERSION_NAME" \
+            --stacktrace \
+            --no-daemon
+
+      - name: Prepare APK artifact and build summary
+        env:
+          NEXT_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          NEXT_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "ERROR: Expected APK not found at $APK_SRC" >&2
+            exit 1
+          fi
+
+          APK_OUT="app/build/outputs/apk/debug/Nexus-Control-v${NEXT_VERSION_NAME}-b${NEXT_VERSION_CODE}-debug.apk"
+          cp "$APK_SRC" "$APK_OUT"
+          APK_SIZE="$(du -h "$APK_OUT" | awk '{print $1}')"
+
+          {
+            echo "### Nexus Control Debug APK Built"
+            echo ""
+            echo "- **Version Name:** \`${NEXT_VERSION_NAME}\`"
+            echo "- **Version Code:** \`${NEXT_VERSION_CODE}\`"
+            echo "- **Artifact File:** \`$(basename "$APK_OUT")\` (${APK_SIZE})"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Prepared $APK_OUT ($APK_SIZE)"
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nexus-Control-debug-v${{ steps.version.outputs.version_name }}-b${{ steps.version.outputs.version_code }}
+          path: app/build/outputs/apk/debug/Nexus-Control-v${{ steps.version.outputs.version_name }}-b${{ steps.version.outputs.version_code }}-debug.apk
+          if-no-files-found: error
+          retention-days: 30
