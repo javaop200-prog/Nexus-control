@@ -24,7 +24,8 @@ import kotlin.math.roundToInt
 /**
  * Lightweight, GPU-accelerated overlay that renders the Mode C (MC) mouse arrow cursor.
  *
- * ALWAYS mounted with `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE | FLAG_LAYOUT_IN_SCREEN` so it
+ * ALWAYS mounted with
+ * `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS` so it
  * never intercepts touches or steals focus. Repositioning updates `translationX` / `translationY`
  * strictly on RenderThread — zero `WindowManager.updateViewLayout()` IPC per frame.
  */
@@ -64,11 +65,13 @@ class McCursorOverlayView(context: Context) : FrameLayout(context) {
     }
 
     fun reposition(tipX: Float, tipY: Float) {
-        hotspotX = tipX
-        hotspotY = tipY
+        val safeX = if (tipX.isFinite()) tipX else hotspotX
+        val safeY = if (tipY.isFinite()) tipY else hotspotY
+        hotspotX = safeX
+        hotspotY = safeY
         val half = boxSizePx * 0.5f
-        translationX = tipX - half
-        translationY = tipY - half
+        translationX = safeX - half
+        translationY = safeY - half
     }
 
     fun currentBoxSizePx(): Int = boxSizePx
@@ -81,7 +84,8 @@ class McCursorOverlayView(context: Context) : FrameLayout(context) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START

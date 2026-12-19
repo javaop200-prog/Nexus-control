@@ -22,14 +22,9 @@ import android.view.KeyEvent
 object KeyEventMetadata {
 
     const val HARDWARE_KEYBOARD_DEVICE_ID = 1
-    const val MB_CAMERA_MOUSE_POINTER_ID = 2
     const val MC_MOUSE_POINTER_ID = 3
     const val CAMERA_TOUCH_POINTER_ID = 9
     const val VIRTUAL_TOUCH_POINTER_ID = 8
-    const val MB_PRIMARY_POINTER_ID = 10
-    const val MB_SECONDARY_POINTER_ID = 11
-    const val MB_POOL_MIN_POINTER_ID = 12
-    const val MB_POOL_MAX_POINTER_ID = 15
     private const val DEVICE_CACHE_TTL_MS = 5_000L
 
     @Volatile

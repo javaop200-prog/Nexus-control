@@ -16,7 +16,6 @@ import com.example.model.MacroSlot
 import com.example.model.MouseKeyCodes
 import com.example.model.OverlayControl
 import com.example.model.OverlaySettings
-import com.example.overlay.MbCameraDeltaFilter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -94,14 +93,6 @@ class InputDispatcher(
     private var lastLmbDownUptimeMs: Long = 0L
     private var lastRmbDownUptimeMs: Long = 0L
     private var suppressedMouseDownMask: Int = 0
-    private val lastMbButtonDownUptimeMs = HashMap<Int, Long>(4)
-    private val pendingMbButtonReleaseRunnables = HashMap<Int, Runnable>(4)
-
-    // Mode B (Universal Touch-Drag) isolated virtual touchscreen button tracking (inputThread)
-    private var activeMbTouchButtonsMask: Int = 0
-    private val mbPointerDownUptimeMs = HashMap<Int, Long>(4)
-    private val pendingMbPointerReleaseRunnables = HashMap<Int, Runnable>(4)
-    private val mbLastTouchCoords = HashMap<Int, Pair<Float, Float>>(4)
 
     // Live in-memory CPS limiter state updated instantaneously inside slider onValueChange
     @Volatile
@@ -145,31 +136,9 @@ class InputDispatcher(
     private val heldKeyDownUptimeMs = HashMap<Int, Long>(16)
     private val pendingKeyReleaseRunnables = HashMap<Int, Runnable>(16)
 
-    // M-B PC-Mode Mouse Camera Orbit batching accumulator (SOURCE_MOUSE + BUTTON_SECONDARY)
-    private val cameraDragBatchLock = Any()
-    private val mbCameraDeltaFilter = MbCameraDeltaFilter()
-    private val mbCameraDeltaBuf = FloatArray(2)
-    private var lastCameraDragFlushUptimeMs: Long = 0L
-    private var cameraDragTickScheduled: Boolean = false
-    private var hasPendingCameraDrag: Boolean = false
-    private var pendingCamDragDx: Float = 0f
-    private var pendingCamDragDy: Float = 0f
-    private var pendingCamAnchorX: Float = 900f
-    private var pendingCamAnchorY: Float = 360f
-    private var pendingCamMinX: Float = 640f
-    private var pendingCamMaxX: Float = 1200f
-    private var pendingCamMinY: Float = 100f
-    private var pendingCamMaxY: Float = 620f
-
     @Volatile
     var isCameraTouchActive: Boolean = false
         private set
-    private var localCamTouchX: Float = 900f
-    private var localCamTouchY: Float = 360f
-
-    private val cameraDragFlushRunnable = Runnable {
-        flushPendingCameraDragOnInputThread()
-    }
 
     private val _activeCodes = MutableStateFlow<Set<Int>>(emptySet())
     val activeCodes: StateFlow<Set<Int>> = _activeCodes.asStateFlow()
@@ -334,9 +303,6 @@ class InputDispatcher(
 
     @Volatile
     var mcMouseScrollInterceptor: ((vScroll: Float) -> Boolean)? = null
-
-    @Volatile
-    var universalTouchDragEnabled: Boolean = false
 
     @Volatile
     var suppressMouseEventsForTouchCamera: Boolean = false
@@ -726,19 +692,6 @@ class InputDispatcher(
                     MouseKeyCodes.MOUSE_RMB -> "RMB"
                     else -> "MMB"
                 }
-                if (!sandboxOnlyMode && isMbUniversalTouchRoutingActive()) {
-                    injectMbButtonTouchOnInputThread(
-                        pointerId = mbPointerSlotForButton(button),
-                        buttonMask = button,
-                        label = label,
-                        pressed = pressed,
-                        sourceTag = sourceTag,
-                        canUseShizuku = canUseShizuku,
-                        canUseA11y = canUseA11y,
-                        backend = backend
-                    )
-                    return
-                }
                 if (!sandboxOnlyMode && suppressMouseEventsForTouchCamera && pressed) {
                     return
                 }
@@ -833,12 +786,9 @@ class InputDispatcher(
     /**
      * Injects a clean click pulse (`ACTION_DOWN` -> `~25ms` -> `ACTION_UP`) at the exact current cursor
      * coordinates on the dedicated HandlerThread.
-     * - Mode C (`VISIBLE`): pure `SOURCE_MOUSE` click with guaranteed ~25ms press hold.
-     * - Mode B (`TOUCH_DRAG`): isolated `SOURCE_TOUCHSCREEN` click on `pointerId = 10`.
      */
     fun sendMouseClickPulse(code: Int, sourceTag: String = "VirtualMouse") {
-        val mbActive = !sandboxOnlyMode && isMbUniversalTouchRoutingActive()
-        if (!sandboxOnlyMode && suppressMouseEventsForTouchCamera && !mbActive) {
+        if (!sandboxOnlyMode && suppressMouseEventsForTouchCamera) {
             onMouseClickPassThroughComplete?.invoke()
             return
         }
@@ -872,33 +822,10 @@ class InputDispatcher(
                     val targetY = resolvedPoint?.second ?: cursorScreenY
                     val holdMs = resolveClickPulseHoldMs(button, isUnlimited)
 
-                    if (mbActive) {
-                        val slot = mbPointerSlotForButton(button)
-                        val injected = if (canUseShizuku) {
-                            val downOk = shizukuBridge.injectMbTouchDown(slot, targetX, targetY)
-                            if (downOk) {
-                                delay(holdMs)
-                                val upResolved = unobstructedPointResolver?.invoke(cursorScreenX, cursorScreenY)
-                                val upX = upResolved?.first ?: cursorScreenX
-                                val upY = upResolved?.second ?: cursorScreenY
-                                shizukuBridge.injectMbTouchUp(slot, upX, upY)
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                        if (!injected && shouldUseAccessibilityFallback()) {
-                            ControlAccessibilityService.instance?.dispatchTapAt(targetX, targetY, durationMs = holdMs)
-                            delay(holdMs + 10L)
-                        }
-                        return@launch
-                    }
-
                     val injected = if (canUseShizuku) {
                         activeMouseButtonMask = activeMouseButtonMask or button
                         val downOk = shizukuBridge.injectMouseButton(button, MotionEvent.ACTION_DOWN, targetX, targetY)
-                        if (isMbPcMouseModeActive() || !isUnlimited) {
+                        if (!isUnlimited) {
                             delay(maxOf(holdMs, MIN_CLICK_PULSE_HOLD_MS))
                         }
                         activeMouseButtonMask = activeMouseButtonMask and button.inv()
@@ -910,8 +837,7 @@ class InputDispatcher(
                     } else {
                         false
                     }
-                    // Strictly prohibit SOURCE_TOUCHSCREEN tap fallback in M-B PC-mode or when Shizuku is active.
-                    if (!injected && !canUseShizuku && cameraLookMode != CameraLookMode.TOUCH_DRAG && shouldUseAccessibilityFallback()) {
+                    if (!injected && !canUseShizuku && shouldUseAccessibilityFallback()) {
                         ControlAccessibilityService.instance?.dispatchTapAt(targetX, targetY, durationMs = holdMs)
                         delay(holdMs + 10L)
                     }
@@ -923,96 +849,16 @@ class InputDispatcher(
         if (loggingEnabled) {
             val backend = when {
                 sandboxOnlyMode -> "SANDBOX"
-                mbActive -> if (canUseShizuku) "SHIZUKU-MB" else "A11Y-MB"
                 canUseShizuku -> "SHIZUKU"
                 canUseA11y -> "A11Y"
                 else -> "LOCAL"
             }
             recordEvent(
-                actionLabel = if (mbActive) "MB_CLICK" else "MOUSE_CLICK",
+                actionLabel = "MOUSE_CLICK",
                 keyLabel = label,
                 detail = "(${cursorScreenX.toInt()},${cursorScreenY.toInt()}) [$sourceTag]",
                 backendTag = backend,
                 isDown = true
-            )
-        }
-    }
-
-    /**
-     * Dispatches an isolated MB virtual touch action (`ACTION_DOWN` / `ACTION_MOVE` / `ACTION_UP`)
-     * on `pointerId >= 10` strictly via `SOURCE_TOUCHSCREEN`, respecting minimum 25ms tap hold
-     * and FIFO ordering with `onPrepareMousePassThrough` / `onMouseClickPassThroughComplete`.
-     */
-    fun sendMbCursorTouch(
-        pointerId: Int,
-        action: Int,
-        screenX: Float = cursorScreenX,
-        screenY: Float = cursorScreenY,
-        sourceTag: String = "MB-Cursor"
-    ) {
-        cursorScreenX = screenX
-        cursorScreenY = screenY
-        if (sandboxOnlyMode || !isMbUniversalTouchRoutingActive()) return
-
-        val safeSlot = if (pointerId in KeyEventMetadata.MB_PRIMARY_POINTER_ID..KeyEventMetadata.MB_POOL_MAX_POINTER_ID) {
-            pointerId
-        } else {
-            KeyEventMetadata.MB_PRIMARY_POINTER_ID
-        }
-        val isDownOrUp = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
-        val prepDelayMs = if (isDownOrUp) {
-            onPrepareMousePassThrough?.invoke(action == MotionEvent.ACTION_DOWN) ?: 0L
-        } else {
-            0L
-        }
-        val canUseShizuku = shouldUseShizuku()
-        val canUseA11y = shouldUseAccessibilityFallback()
-
-        inputHandler.post {
-            when (action) {
-                MotionEvent.ACTION_DOWN -> {
-                    pendingMbPointerReleaseRunnables.remove(safeSlot)?.let {
-                        inputHandler.removeCallbacks(it)
-                        emitMbPointerUpNowOnInputThread(safeSlot, screenX, screenY, canUseShizuku)
-                    }
-                    if (prepDelayMs > 0L) {
-                        SystemClock.sleep(prepDelayMs.coerceAtMost(24L))
-                    }
-                    val ok = if (canUseShizuku) {
-                        shizukuBridge.injectMbTouchDown(safeSlot, screenX, screenY)
-                    } else {
-                        false
-                    }
-                    if (ok) {
-                        mbPointerDownUptimeMs[safeSlot] = SystemClock.uptimeMillis()
-                        mbLastTouchCoords[safeSlot] = screenX to screenY
-                        if (safeSlot == KeyEventMetadata.MB_PRIMARY_POINTER_ID) {
-                            activeMbTouchButtonsMask = activeMbTouchButtonsMask or MotionEvent.BUTTON_PRIMARY
-                        }
-                    } else if (canUseA11y) {
-                        ControlAccessibilityService.instance?.dispatchTapAt(screenX, screenY, durationMs = MIN_CLICK_PULSE_HOLD_MS)
-                        onMouseClickPassThroughComplete?.invoke()
-                    }
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (safeSlot !in mbPointerDownUptimeMs) return@post
-                    mbLastTouchCoords[safeSlot] = screenX to screenY
-                    if (canUseShizuku) {
-                        shizukuBridge.injectMbTouchMove(safeSlot, screenX, screenY)
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    scheduleMbPointerUpWithMinHoldOnInputThread(safeSlot, screenX, screenY, canUseShizuku)
-                }
-            }
-        }
-        if (loggingEnabled && isDownOrUp) {
-            recordEvent(
-                actionLabel = if (action == MotionEvent.ACTION_DOWN) "MB_DOWN" else "MB_UP",
-                keyLabel = "P$safeSlot",
-                detail = "(${screenX.toInt()},${screenY.toInt()}) [$sourceTag]",
-                backendTag = if (canUseShizuku) "SHIZUKU-MB" else "A11Y-MB",
-                isDown = action == MotionEvent.ACTION_DOWN
             )
         }
     }
@@ -1026,19 +872,8 @@ class InputDispatcher(
         immediate: Boolean = false
     ) {
         if (suppressMouseEventsForTouchCamera) {
-            // In MB, update tracked cursor tip & move any active held MB virtual pointer (never hover)
             cursorScreenX = screenX
             cursorScreenY = screenY
-            if (!sandboxOnlyMode && isMbUniversalTouchRoutingActive() && activeMbTouchButtonsMask != 0 && shouldUseShizuku()) {
-                inputHandler.post {
-                    if ((activeMbTouchButtonsMask and MotionEvent.BUTTON_PRIMARY) != 0 &&
-                        KeyEventMetadata.MB_PRIMARY_POINTER_ID in mbPointerDownUptimeMs
-                    ) {
-                        mbLastTouchCoords[KeyEventMetadata.MB_PRIMARY_POINTER_ID] = screenX to screenY
-                        shizukuBridge.injectMbTouchMove(KeyEventMetadata.MB_PRIMARY_POINTER_ID, screenX, screenY)
-                    }
-                }
-            }
             return
         }
         cursorScreenX = screenX
@@ -1077,198 +912,6 @@ class InputDispatcher(
                 flushPendingCursorMoveOnInputThread(updateTimestamp = true)
             }
             shizukuBridge.setCameraPointerActive(active, screenX, screenY)
-        }
-    }
-
-    /**
-     * Starts or ends M-B PC-Mode Right-Click Camera Orbit Drag strictly via `SOURCE_MOUSE` +
-     * `TOOL_TYPE_MOUSE` + `BUTTON_SECONDARY` on isolated `MB_CAMERA_MOUSE_POINTER_ID = 2`.
-     * Never injects `SOURCE_TOUCHSCREEN` or `TOOL_TYPE_FINGER`, preventing touch-mode UI flipping.
-     */
-    fun setCameraTouchDragActive(
-        active: Boolean,
-        anchorX: Float,
-        anchorY: Float,
-        minX: Float = 1f,
-        maxX: Float = maxOf(anchorX + 200f, 1200f),
-        minY: Float = 1f,
-        maxY: Float = maxOf(anchorY + 200f, 700f)
-    ) {
-        if (sandboxOnlyMode) return
-        if (active && (!universalTouchDragEnabled || cameraLookMode != CameraLookMode.TOUCH_DRAG)) {
-            return
-        }
-        inputHandler.post {
-            if (!active) {
-                inputHandler.removeCallbacks(cameraDragFlushRunnable)
-                synchronized(cameraDragBatchLock) {
-                    cameraDragTickScheduled = false
-                    hasPendingCameraDrag = false
-                    pendingCamDragDx = 0f
-                    pendingCamDragDy = 0f
-                    mbCameraDeltaFilter.reset()
-                }
-                isCameraTouchActive = false
-                shizukuBridge.setMbMouseCameraDragActive(false, anchorX, anchorY)
-                onRestoreCameraTouchPassThrough?.invoke(0L)
-                return@post
-            }
-
-            if (!universalTouchDragEnabled || cameraLookMode != CameraLookMode.TOUCH_DRAG) {
-                if (isCameraTouchActive) {
-                    isCameraTouchActive = false
-                    mbCameraDeltaFilter.reset()
-                    shizukuBridge.setMbMouseCameraDragActive(false, anchorX, anchorY)
-                }
-                onRestoreCameraTouchPassThrough?.invoke(0L)
-                return@post
-            }
-
-            val canUseShizuku = shouldUseShizuku()
-            if (canUseShizuku) {
-                mbCameraDeltaFilter.reset()
-                val ok = shizukuBridge.setMbMouseCameraDragActive(true, anchorX, anchorY)
-                if (ok) {
-                    isCameraTouchActive = true
-                    localCamTouchX = anchorX
-                    localCamTouchY = anchorY
-                    onRestoreCameraTouchPassThrough?.invoke(2L)
-                } else {
-                    onRestoreCameraTouchPassThrough?.invoke(0L)
-                }
-            } else {
-                onRestoreCameraTouchPassThrough?.invoke(0L)
-            }
-        }
-    }
-
-    /**
-     * Routes throttled 60–120Hz camera drag deltas into M-B PC-mode `SOURCE_MOUSE`
-     * right-click orbit drag events with spike clamping, velocity smoothing, and seamless
-     * edge re-anchoring for infinite 360-degree camera rotation.
-     */
-    fun sendCameraTouchDragDelta(
-        dx: Float,
-        dy: Float,
-        anchorX: Float,
-        anchorY: Float,
-        minX: Float,
-        maxX: Float,
-        minY: Float,
-        maxY: Float
-    ) {
-        if (!universalTouchDragEnabled || cameraLookMode != CameraLookMode.TOUCH_DRAG) {
-            return
-        }
-        val canUseShizuku = shouldUseShizuku()
-        if (!sandboxOnlyMode && canUseShizuku) {
-            var scheduleAtUptime = -1L
-            synchronized(cameraDragBatchLock) {
-                pendingCamDragDx += dx
-                pendingCamDragDy += dy
-                pendingCamAnchorX = anchorX
-                pendingCamAnchorY = anchorY
-                pendingCamMinX = minX
-                pendingCamMaxX = maxX
-                pendingCamMinY = minY
-                pendingCamMaxY = maxY
-                hasPendingCameraDrag = true
-                if (!cameraDragTickScheduled) {
-                    cameraDragTickScheduled = true
-                    val now = SystemClock.uptimeMillis()
-                    val interval = cursorFrameIntervalMs.coerceIn(8L, 17L)
-                    scheduleAtUptime = if (now - lastCameraDragFlushUptimeMs >= interval) {
-                        now
-                    } else {
-                        lastCameraDragFlushUptimeMs + interval
-                    }
-                }
-            }
-            if (scheduleAtUptime >= 0L) {
-                inputHandler.postAtTime(cameraDragFlushRunnable, scheduleAtUptime)
-            }
-        }
-        if (loggingEnabled) {
-            val backend = if (sandboxOnlyMode) "SANDBOX" else if (canUseShizuku) "SHIZUKU-MB" else "LOCAL"
-            recordEvent(
-                actionLabel = "MB_ORBIT",
-                keyLabel = "RMB_DRAG",
-                detail = "ΔX=${String.format(Locale.US, "%.1f", dx)} ΔY=${String.format(Locale.US, "%.1f", dy)}",
-                backendTag = backend,
-                isDown = true
-            )
-        }
-    }
-
-    private fun flushPendingCameraDragOnInputThread() {
-        val rawDx: Float
-        val rawDy: Float
-        val ax: Float
-        val ay: Float
-        val minX: Float
-        val maxX: Float
-        val minY: Float
-        val maxY: Float
-        synchronized(cameraDragBatchLock) {
-            cameraDragTickScheduled = false
-            if (!hasPendingCameraDrag) return
-            hasPendingCameraDrag = false
-            rawDx = pendingCamDragDx
-            rawDy = pendingCamDragDy
-            ax = pendingCamAnchorX
-            ay = pendingCamAnchorY
-            minX = pendingCamMinX
-            maxX = pendingCamMaxX
-            minY = pendingCamMinY
-            maxY = pendingCamMaxY
-            pendingCamDragDx = 0f
-            pendingCamDragDy = 0f
-        }
-        lastCameraDragFlushUptimeMs = SystemClock.uptimeMillis()
-        if (!universalTouchDragEnabled || cameraLookMode != CameraLookMode.TOUCH_DRAG) {
-            if (isCameraTouchActive) {
-                isCameraTouchActive = false
-                mbCameraDeltaFilter.reset()
-                shizukuBridge.setMbMouseCameraDragActive(false, ax, ay)
-                onRestoreCameraTouchPassThrough?.invoke(0L)
-            }
-            return
-        }
-        if (!mbCameraDeltaFilter.filter(rawDx, rawDy, mbCameraDeltaBuf)) return
-        val dx = mbCameraDeltaBuf[0]
-        val dy = mbCameraDeltaBuf[1]
-
-        val safeMinX = minOf(minX, maxX)
-        val safeMaxX = maxOf(minX, maxX)
-        val safeMinY = minOf(minY, maxY)
-        val safeMaxY = maxOf(minY, maxY)
-        val safeAnchorX = ax.coerceIn(safeMinX, safeMaxX)
-        val safeAnchorY = ay.coerceIn(safeMinY, safeMaxY)
-
-        val candX = localCamTouchX + dx
-        val candY = localCamTouchY + dy
-        val atAnchor = abs(localCamTouchX - safeAnchorX) < 0.5f && abs(localCamTouchY - safeAnchorY) < 0.5f
-        val willReCenter = !isCameraTouchActive || (
-            !atAnchor && (candX < safeMinX || candX > safeMaxX || candY < safeMinY || candY > safeMaxY)
-            )
-
-        if (shouldUseShizuku()) {
-            val ok = shizukuBridge.injectMbMouseCameraDragDelta(dx, dy, safeAnchorX, safeAnchorY, safeMinX, safeMaxX, safeMinY, safeMaxY)
-            if (ok) {
-                isCameraTouchActive = true
-                if (willReCenter) {
-                    localCamTouchX = (safeAnchorX + dx).coerceIn(safeMinX, safeMaxX)
-                    localCamTouchY = (safeAnchorY + dy).coerceIn(safeMinY, safeMaxY)
-                    onRestoreCameraTouchPassThrough?.invoke(2L)
-                } else {
-                    localCamTouchX = candX.coerceIn(safeMinX, safeMaxX)
-                    localCamTouchY = candY.coerceIn(safeMinY, safeMaxY)
-                }
-            } else if (willReCenter) {
-                onRestoreCameraTouchPassThrough?.invoke(0L)
-            }
-        } else if (willReCenter) {
-            onRestoreCameraTouchPassThrough?.invoke(0L)
         }
     }
 
@@ -1387,19 +1030,12 @@ class InputDispatcher(
 
     fun releaseAll() {
         inputHandler.removeCallbacks(cursorFlushRunnable)
-        inputHandler.removeCallbacks(cameraDragFlushRunnable)
         synchronized(moveBatchLock) {
             cursorTickScheduled = false
             hasPendingMove = false
             pendingMoveDx = 0f
             pendingMoveDy = 0f
             pendingMoveSendRelative = false
-        }
-        synchronized(cameraDragBatchLock) {
-            cameraDragTickScheduled = false
-            hasPendingCameraDrag = false
-            pendingCamDragDx = 0f
-            pendingCamDragDy = 0f
         }
         val runs = activeMacroRuns.values.toList()
         activeMacroRuns.clear()
@@ -1421,16 +1057,11 @@ class InputDispatcher(
                 run.isRunning.set(false)
             }
             releaseAllHeldKeyboardKeysOnInputThread()
-            releaseAllPendingMbReleasesOnInputThread()
-            releaseAllMbPointersOnInputThread()
-            mbCameraDeltaFilter.reset()
             activeMouseButtonMask = 0
             suppressedMouseDownMask = 0
             isCameraTouchActive = false
             shizukuBridge.setCameraPointerActive(false, cursorScreenX, cursorScreenY)
-            shizukuBridge.setMbMouseCameraDragActive(false, pendingCamAnchorX, pendingCamAnchorY)
-            shizukuBridge.setCameraTouchDragActive(false, pendingCamAnchorX, pendingCamAnchorY)
-            shizukuBridge.releaseMbPointers()
+            shizukuBridge.setCameraTouchDragActive(false, cursorScreenX, cursorScreenY)
             ControlAccessibilityService.instance?.stopCameraTouchDrag()
             onRestoreCameraTouchPassThrough?.invoke(0L)
             onMouseClickPassThroughComplete?.invoke()
@@ -1438,14 +1069,12 @@ class InputDispatcher(
     }
 
     /**
-     * Immediately cancels any pending mouse-move or camera-drag batches and cleanly releases
-     * both Mode A (mouse camera pointer 0) and Mode B (isolated PC-mode RMB orbit pointer 2)
-     * without affecting currently held keyboard keys. Used when switching between Mode A, B, and C
-     * or unlocking the cursor.
+     * Immediately cancels any pending mouse-move batches and cleanly releases Mode A
+     * (mouse camera pointer 0) without affecting currently held keyboard keys.
+     * Used when switching between Mode A and Mode C or unlocking the cursor.
      */
     fun resetAllCameraStreams() {
         inputHandler.removeCallbacks(cursorFlushRunnable)
-        inputHandler.removeCallbacks(cameraDragFlushRunnable)
         synchronized(moveBatchLock) {
             cursorTickScheduled = false
             hasPendingMove = false
@@ -1453,31 +1082,12 @@ class InputDispatcher(
             pendingMoveDy = 0f
             pendingMoveSendRelative = false
         }
-        synchronized(cameraDragBatchLock) {
-            cameraDragTickScheduled = false
-            hasPendingCameraDrag = false
-            pendingCamDragDx = 0f
-            pendingCamDragDy = 0f
-            mbCameraDeltaFilter.reset()
-        }
         inputHandler.post {
-            releaseAllPendingMbReleasesOnInputThread()
-            releaseAllMbPointersOnInputThread()
             isCameraTouchActive = false
             shizukuBridge.setCameraPointerActive(false, cursorScreenX, cursorScreenY)
-            shizukuBridge.setMbMouseCameraDragActive(false, pendingCamAnchorX, pendingCamAnchorY)
-            shizukuBridge.setCameraTouchDragActive(false, pendingCamAnchorX, pendingCamAnchorY)
-            shizukuBridge.releaseMbPointers()
+            shizukuBridge.setCameraTouchDragActive(false, cursorScreenX, cursorScreenY)
             ControlAccessibilityService.instance?.stopCameraTouchDrag()
             onRestoreCameraTouchPassThrough?.invoke(0L)
-            onMouseClickPassThroughComplete?.invoke()
-        }
-    }
-
-    fun releaseAllMbPointers() {
-        inputHandler.post {
-            releaseAllMbPointersOnInputThread()
-            shizukuBridge.releaseMbPointers()
             onMouseClickPassThroughComplete?.invoke()
         }
     }
@@ -1671,23 +1281,6 @@ class InputDispatcher(
         }
     }
 
-    private fun isMbPcMouseModeActive(): Boolean {
-        return !sandboxOnlyMode &&
-            universalTouchDragEnabled &&
-            cameraLookMode == CameraLookMode.TOUCH_DRAG
-    }
-
-    private fun isMbUniversalTouchRoutingActive(): Boolean {
-        // M-B now runs strictly in PC-mode SOURCE_MOUSE (never SOURCE_TOUCHSCREEN / TOOL_TYPE_FINGER).
-        return false
-    }
-
-    private fun mbPointerSlotForButton(button: Int): Int = when (button) {
-        MotionEvent.BUTTON_PRIMARY -> KeyEventMetadata.MB_PRIMARY_POINTER_ID
-        MotionEvent.BUTTON_SECONDARY -> KeyEventMetadata.MB_SECONDARY_POINTER_ID
-        else -> KeyEventMetadata.MB_POOL_MIN_POINTER_ID
-    }
-
     private fun resolveClickPulseHoldMs(button: Int, isUnlimited: Boolean): Long {
         if (isUnlimited) return MIN_CLICK_PULSE_HOLD_MS
         val minIntervalMs = when (button) {
@@ -1706,15 +1299,13 @@ class InputDispatcher(
         if (!sandboxOnlyMode && mcMouseButtonInterceptor?.invoke(button, pressed) == true) {
             return
         }
-        val mbActive = !sandboxOnlyMode && isMbUniversalTouchRoutingActive()
-        if (!sandboxOnlyMode && suppressMouseEventsForTouchCamera && !mbActive && pressed) {
+        if (!sandboxOnlyMode && suppressMouseEventsForTouchCamera && pressed) {
             return
         }
         val canUseShizuku = shouldUseShizuku()
         val canUseA11y = ControlAccessibilityService.isConnected.value
         val backend = when {
             sandboxOnlyMode -> "SANDBOX"
-            mbActive -> if (canUseShizuku) "SHIZUKU-MB" else "A11Y-MB"
             canUseShizuku -> "SHIZUKU"
             canUseA11y -> "A11Y"
             else -> "LOCAL"
@@ -1725,20 +1316,6 @@ class InputDispatcher(
             inputHandler.post {
                 if (!shouldAllowMouseButtonOnInputThread(button, pressed)) {
                     if (!pressed) onMouseClickPassThroughComplete?.invoke()
-                    return@post
-                }
-                if (mbActive) {
-                    injectMbButtonTouchOnInputThread(
-                        pointerId = mbPointerSlotForButton(button),
-                        buttonMask = button,
-                        label = label,
-                        pressed = pressed,
-                        sourceTag = sourceTag,
-                        canUseShizuku = canUseShizuku,
-                        canUseA11y = shouldUseAccessibilityFallback(),
-                        backend = backend,
-                        prepDelayMs = prepDelayMs
-                    )
                     return@post
                 }
                 // Strict FIFO sync: flush any pending cursor move FIRST so ACTION_DOWN/ACTION_UP
@@ -1825,13 +1402,6 @@ class InputDispatcher(
         val targetY = resolvedPoint?.second ?: cursorScreenY
 
         if (pressed) {
-            pendingMbButtonReleaseRunnables.remove(button)?.let {
-                inputHandler.removeCallbacks(it)
-                activeMouseButtonMask = activeMouseButtonMask and button.inv()
-                if (!sandboxOnlyMode && shouldUseShizuku()) {
-                    shizukuBridge.injectMouseButton(button, MotionEvent.ACTION_UP, targetX, targetY)
-                }
-            }
             activeMouseButtonMask = activeMouseButtonMask or button
             if (!sandboxOnlyMode) {
                 val injected = if (canUseShizuku) {
@@ -1839,49 +1409,14 @@ class InputDispatcher(
                 } else {
                     false
                 }
-                if (injected && isMbPcMouseModeActive()) {
-                    lastMbButtonDownUptimeMs[button] = SystemClock.uptimeMillis()
-                }
-                // NEVER fall back to Accessibility dispatchTapAt (SOURCE_TOUCHSCREEN / TOOL_TYPE_FINGER)
-                // when Shizuku is active or in M-B PC-mode — finger touch events flip games to Touch UI.
-                if (!injected && !canUseShizuku && cameraLookMode != CameraLookMode.TOUCH_DRAG && canUseA11y) {
+                if (!injected && !canUseShizuku && canUseA11y) {
                     ControlAccessibilityService.instance?.dispatchTapAt(targetX, targetY, durationMs = a11yTapDurationMs)
                 }
             }
         } else {
-            val enforceMinHold = !bypassMinHold && isMbPcMouseModeActive()
-            val downTime = if (enforceMinHold) lastMbButtonDownUptimeMs[button] else null
-            val elapsedMs = if (downTime != null) SystemClock.uptimeMillis() - downTime else MIN_CLICK_PULSE_HOLD_MS
-            if (!sandboxOnlyMode && enforceMinHold && downTime != null && elapsedMs in 0L until MIN_CLICK_PULSE_HOLD_MS) {
-                val remaining = MIN_CLICK_PULSE_HOLD_MS - elapsedMs
-                pendingMbButtonReleaseRunnables.remove(button)?.let { inputHandler.removeCallbacks(it) }
-                val releaseTask = Runnable {
-                    pendingMbButtonReleaseRunnables.remove(button)
-                    lastMbButtonDownUptimeMs.remove(button)
-                    activeMouseButtonMask = activeMouseButtonMask and button.inv()
-                    if (shouldUseShizuku()) {
-                        val upPt = unobstructedPointResolver?.invoke(cursorScreenX, cursorScreenY)
-                        shizukuBridge.injectMouseButton(
-                            button,
-                            MotionEvent.ACTION_UP,
-                            upPt?.first ?: cursorScreenX,
-                            upPt?.second ?: cursorScreenY
-                        )
-                    }
-                    onMouseClickPassThroughComplete?.invoke()
-                }
-                pendingMbButtonReleaseRunnables[button] = releaseTask
-                inputHandler.postDelayed(releaseTask, remaining)
-            } else {
-                lastMbButtonDownUptimeMs.remove(button)
-                pendingMbButtonReleaseRunnables.remove(button)?.let { inputHandler.removeCallbacks(it) }
-                activeMouseButtonMask = activeMouseButtonMask and button.inv()
-                if (!sandboxOnlyMode && canUseShizuku) {
-                    shizukuBridge.injectMouseButton(button, MotionEvent.ACTION_UP, targetX, targetY)
-                }
-                if (!sandboxOnlyMode && enforceMinHold) {
-                    onMouseClickPassThroughComplete?.invoke()
-                }
+            activeMouseButtonMask = activeMouseButtonMask and button.inv()
+            if (!sandboxOnlyMode && canUseShizuku) {
+                shizukuBridge.injectMouseButton(button, MotionEvent.ACTION_UP, targetX, targetY)
             }
         }
 
@@ -1897,119 +1432,6 @@ class InputDispatcher(
                 isDown = pressed
             )
         }
-    }
-
-    private fun injectMbButtonTouchOnInputThread(
-        pointerId: Int,
-        buttonMask: Int,
-        label: String,
-        pressed: Boolean,
-        sourceTag: String,
-        canUseShizuku: Boolean,
-        canUseA11y: Boolean,
-        backend: String,
-        prepDelayMs: Long = -1L
-    ) {
-        val targetX = cursorScreenX
-        val targetY = cursorScreenY
-        if (pressed) {
-            pendingMbPointerReleaseRunnables.remove(pointerId)?.let {
-                inputHandler.removeCallbacks(it)
-                emitMbPointerUpNowOnInputThread(pointerId, targetX, targetY, canUseShizuku)
-            }
-            val effectivePrep = if (prepDelayMs >= 0L) prepDelayMs else (onPrepareMousePassThrough?.invoke(true) ?: 0L)
-            if (effectivePrep > 0L) {
-                SystemClock.sleep(effectivePrep.coerceAtMost(24L))
-            }
-            val ok = if (canUseShizuku) {
-                shizukuBridge.injectMbTouchDown(pointerId, targetX, targetY)
-            } else {
-                false
-            }
-            if (ok) {
-                mbPointerDownUptimeMs[pointerId] = SystemClock.uptimeMillis()
-                mbLastTouchCoords[pointerId] = targetX to targetY
-                activeMbTouchButtonsMask = activeMbTouchButtonsMask or buttonMask
-            } else if (canUseA11y) {
-                ControlAccessibilityService.instance?.dispatchTapAt(targetX, targetY, durationMs = MIN_CLICK_PULSE_HOLD_MS)
-                onMouseClickPassThroughComplete?.invoke()
-            }
-        } else {
-            activeMbTouchButtonsMask = activeMbTouchButtonsMask and buttonMask.inv()
-            scheduleMbPointerUpWithMinHoldOnInputThread(pointerId, targetX, targetY, canUseShizuku)
-        }
-        if (loggingEnabled) {
-            recordEvent(
-                actionLabel = if (pressed) "MB_DOWN" else "MB_UP",
-                keyLabel = label,
-                detail = "(${targetX.toInt()},${targetY.toInt()}) P$pointerId [$sourceTag]",
-                backendTag = backend,
-                isDown = pressed
-            )
-        }
-    }
-
-    private fun scheduleMbPointerUpWithMinHoldOnInputThread(
-        pointerId: Int,
-        x: Float,
-        y: Float,
-        canUseShizuku: Boolean
-    ) {
-        val downTime = mbPointerDownUptimeMs[pointerId]
-        val elapsedMs = if (downTime != null) SystemClock.uptimeMillis() - downTime else MIN_CLICK_PULSE_HOLD_MS
-        if (downTime != null && elapsedMs in 0L until MIN_CLICK_PULSE_HOLD_MS) {
-            val remaining = MIN_CLICK_PULSE_HOLD_MS - elapsedMs
-            pendingMbPointerReleaseRunnables.remove(pointerId)?.let { inputHandler.removeCallbacks(it) }
-            val releaseTask = Runnable {
-                pendingMbPointerReleaseRunnables.remove(pointerId)
-                emitMbPointerUpNowOnInputThread(pointerId, cursorScreenX, cursorScreenY, shouldUseShizuku())
-                onMouseClickPassThroughComplete?.invoke()
-            }
-            pendingMbPointerReleaseRunnables[pointerId] = releaseTask
-            inputHandler.postDelayed(releaseTask, remaining)
-        } else {
-            pendingMbPointerReleaseRunnables.remove(pointerId)?.let { inputHandler.removeCallbacks(it) }
-            emitMbPointerUpNowOnInputThread(pointerId, x, y, canUseShizuku)
-            onMouseClickPassThroughComplete?.invoke()
-        }
-    }
-
-    private fun emitMbPointerUpNowOnInputThread(
-        pointerId: Int,
-        x: Float,
-        y: Float,
-        canUseShizuku: Boolean
-    ) {
-        val wasDown = mbPointerDownUptimeMs.remove(pointerId) != null
-        val coords = mbLastTouchCoords.remove(pointerId)
-        val upX = if (x.isFinite()) x else (coords?.first ?: cursorScreenX)
-        val upY = if (y.isFinite()) y else (coords?.second ?: cursorScreenY)
-        if (pointerId == KeyEventMetadata.MB_PRIMARY_POINTER_ID) {
-            activeMbTouchButtonsMask = activeMbTouchButtonsMask and MotionEvent.BUTTON_PRIMARY.inv()
-        } else if (pointerId == KeyEventMetadata.MB_SECONDARY_POINTER_ID) {
-            activeMbTouchButtonsMask = activeMbTouchButtonsMask and MotionEvent.BUTTON_SECONDARY.inv()
-        }
-        if (wasDown && canUseShizuku) {
-            shizukuBridge.injectMbTouchUp(pointerId, upX, upY)
-        }
-    }
-
-    private fun releaseAllMbPointersOnInputThread() {
-        for (r in pendingMbPointerReleaseRunnables.values) {
-            inputHandler.removeCallbacks(r)
-        }
-        pendingMbPointerReleaseRunnables.clear()
-        mbPointerDownUptimeMs.clear()
-        mbLastTouchCoords.clear()
-        activeMbTouchButtonsMask = 0
-    }
-
-    private fun releaseAllPendingMbReleasesOnInputThread() {
-        for (r in pendingMbButtonReleaseRunnables.values) {
-            inputHandler.removeCallbacks(r)
-        }
-        pendingMbButtonReleaseRunnables.clear()
-        lastMbButtonDownUptimeMs.clear()
     }
 
     private fun dispatchMouseScroll(vScroll: Float, label: String, sourceTag: String = "") {

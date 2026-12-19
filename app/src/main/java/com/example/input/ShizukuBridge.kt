@@ -8,6 +8,7 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
 import android.os.SystemClock
+import android.util.Log
 import android.view.Display
 import android.view.InputDevice
 import android.view.InputEvent
@@ -15,9 +16,6 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import com.example.BuildConfig
-import com.example.overlay.mc.McCursorProtocol
-import com.example.overlay.mc.McMouseEventSpec
-import com.example.overlay.mc.McMouseStateMachine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -114,20 +112,6 @@ class ShizukuBridge(private val context: Context) {
 
     private val bindLock = Any()
     private val mouseLock = Any()
-    private val mbCameraMouseLock = Any()
-    private val mcMouseLock = Any()
-    private val mcStateMachine = McMouseStateMachine()
-    private val mcPointerProps = arrayOf(
-        MotionEvent.PointerProperties().apply {
-            id = McCursorProtocol.MC_POINTER_ID
-            toolType = MotionEvent.TOOL_TYPE_MOUSE
-        }
-    )
-    private val mcPointerCoords = arrayOf(
-        MotionEvent.PointerCoords().apply {
-            size = 0f
-        }
-    )
     private val cameraTouchLock = Any()
     private val keyEventFactory = KeyEventMetadata.HardwareKeyEventFactory()
     private var cameraPointerActive: Boolean = false
@@ -147,13 +131,6 @@ class ShizukuBridge(private val context: Context) {
         return next
     }
     @Volatile
-    var isMbMouseCameraDragActive: Boolean = false
-        private set
-    private var mbCameraMouseDownTime: Long = 0L
-    private var lastMbCameraMouseEventTime: Long = 0L
-    private var mbCameraMouseX: Float = 900f
-    private var mbCameraMouseY: Float = 360f
-    @Volatile
     var isCameraTouchActive: Boolean = false
         private set
     private var cameraTouchDownTime: Long = 0L
@@ -168,17 +145,6 @@ class ShizukuBridge(private val context: Context) {
         }
     )
     private val singlePointerCoords = arrayOf(
-        MotionEvent.PointerCoords().apply {
-            size = 0f
-        }
-    )
-    private val mbCameraPointerProps = arrayOf(
-        MotionEvent.PointerProperties().apply {
-            id = MB_CAMERA_MOUSE_POINTER_ID
-            toolType = MotionEvent.TOOL_TYPE_MOUSE
-        }
-    )
-    private val mbCameraPointerCoords = arrayOf(
         MotionEvent.PointerCoords().apply {
             size = 0f
         }
@@ -976,345 +942,6 @@ class ShizukuBridge(private val context: Context) {
         }
     }
 
-    /**
-     * M-B PC-mode right-click camera orbit drag strictly using `SOURCE_MOUSE` + `TOOL_TYPE_MOUSE`
-     * + `BUTTON_SECONDARY` on isolated `MB_CAMERA_MOUSE_POINTER_ID = 2` so universal PC/3D games
-     * never flip to Mobile Touch Mode. Never shares state with M-A (`cameraPointerActive`).
-     */
-    fun setMbMouseCameraDragActive(active: Boolean, anchorX: Float, anchorY: Float): Boolean {
-        val svc = remoteService
-        if (svc != null) {
-            try {
-                if (svc.setMbMouseCameraDragActive(active, anchorX, anchorY)) {
-                    isMbMouseCameraDragActive = active
-                    return true
-                }
-            } catch (_: Throwable) {
-                remoteService = null
-                if (overlaySessionActive) {
-                    scheduleAutoReconnect("UserService lost during MB mouse camera drag state change")
-                }
-            }
-        } else if (!isReadyOrConnecting()) {
-            if (!active) isMbMouseCameraDragActive = false
-            return false
-        }
-
-        val binderInj = directBinderInjector ?: run {
-            if (!active) isMbMouseCameraDragActive = false
-            return false
-        }
-        val now = SystemClock.uptimeMillis()
-        return synchronized(mbCameraMouseLock) {
-            val safeAnchorX = if (anchorX.isFinite()) anchorX else mbCameraMouseX
-            val safeAnchorY = if (anchorY.isFinite()) anchorY else mbCameraMouseY
-            if (active) {
-                if (isMbMouseCameraDragActive) return@synchronized true
-                val dt = maxOf(now, lastMbCameraMouseEventTime)
-                lastMbCameraMouseEventTime = dt
-                mbCameraMouseX = safeAnchorX
-                mbCameraMouseY = safeAnchorY
-                mbCameraMouseDownTime = dt
-                isMbMouseCameraDragActive = true
-                val downOk = dispatchBinderMbCameraMouseLocked(
-                    injector = binderInj,
-                    action = MotionEvent.ACTION_DOWN,
-                    buttonState = MotionEvent.BUTTON_SECONDARY,
-                    actionButton = 0,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = mbCameraMouseDownTime,
-                    eventTime = dt,
-                    pressure = 1f
-                )
-                val pressOk = if (downOk) {
-                    dispatchBinderMbCameraMouseLocked(
-                        injector = binderInj,
-                        action = MotionEvent.ACTION_BUTTON_PRESS,
-                        buttonState = MotionEvent.BUTTON_SECONDARY,
-                        actionButton = MotionEvent.BUTTON_SECONDARY,
-                        x = mbCameraMouseX,
-                        y = mbCameraMouseY,
-                        downTime = mbCameraMouseDownTime,
-                        eventTime = dt,
-                        pressure = 1f
-                    )
-                } else {
-                    false
-                }
-                if (!downOk || !pressOk) {
-                    if (downOk) {
-                        dispatchBinderMbCameraMouseLocked(
-                            injector = binderInj,
-                            action = MotionEvent.ACTION_UP,
-                            buttonState = 0,
-                            actionButton = 0,
-                            x = mbCameraMouseX,
-                            y = mbCameraMouseY,
-                            downTime = mbCameraMouseDownTime,
-                            eventTime = maxOf(dt + 1L, SystemClock.uptimeMillis()),
-                            pressure = 0f
-                        )
-                    }
-                    isMbMouseCameraDragActive = false
-                    mbCameraMouseDownTime = 0L
-                    false
-                } else {
-                    true
-                }
-            } else {
-                if (!isMbMouseCameraDragActive) return@synchronized true
-                val dt = if (mbCameraMouseDownTime > 0L) mbCameraMouseDownTime else now
-                val upTime = maxOf(now, dt + 1L, lastMbCameraMouseEventTime)
-                lastMbCameraMouseEventTime = upTime
-                val relOk = dispatchBinderMbCameraMouseLocked(
-                    injector = binderInj,
-                    action = MotionEvent.ACTION_BUTTON_RELEASE,
-                    buttonState = 0,
-                    actionButton = MotionEvent.BUTTON_SECONDARY,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = dt,
-                    eventTime = upTime,
-                    pressure = 0f
-                )
-                val upOk = dispatchBinderMbCameraMouseLocked(
-                    injector = binderInj,
-                    action = MotionEvent.ACTION_UP,
-                    buttonState = 0,
-                    actionButton = 0,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = dt,
-                    eventTime = upTime,
-                    pressure = 0f
-                )
-                isMbMouseCameraDragActive = false
-                mbCameraMouseDownTime = 0L
-                relOk || upOk
-            }
-        }
-    }
-
-    fun injectMbMouseCameraDragDelta(
-        dx: Float,
-        dy: Float,
-        anchorX: Float,
-        anchorY: Float,
-        minX: Float,
-        maxX: Float,
-        minY: Float,
-        maxY: Float
-    ): Boolean {
-        val svc = remoteService
-        if (svc != null) {
-            try {
-                if (svc.injectMbMouseCameraDragDelta(dx, dy, anchorX, anchorY, minX, maxX, minY, maxY)) {
-                    isMbMouseCameraDragActive = true
-                    return true
-                }
-            } catch (_: Throwable) {
-                remoteService = null
-                if (overlaySessionActive) {
-                    scheduleAutoReconnect("UserService lost during MB mouse camera drag")
-                }
-            }
-        } else if (!isReadyOrConnecting()) {
-            return false
-        }
-
-        val binderInj = directBinderInjector ?: return false
-        if (!dx.isFinite() || !dy.isFinite()) return false
-        if (dx == 0f && dy == 0f) return true
-        val now = SystemClock.uptimeMillis()
-        return synchronized(mbCameraMouseLock) {
-            val safeMinX = minOf(minX, maxX)
-            val safeMaxX = maxOf(minX, maxX)
-            val safeMinY = minOf(minY, maxY)
-            val safeMaxY = maxOf(minY, maxY)
-            val safeAnchorX = anchorX.coerceIn(safeMinX, safeMaxX)
-            val safeAnchorY = anchorY.coerceIn(safeMinY, safeMaxY)
-
-            if (!isMbMouseCameraDragActive) {
-                val dt = maxOf(now, lastMbCameraMouseEventTime)
-                lastMbCameraMouseEventTime = dt
-                mbCameraMouseX = safeAnchorX
-                mbCameraMouseY = safeAnchorY
-                mbCameraMouseDownTime = dt
-                isMbMouseCameraDragActive = true
-                val downOk = dispatchBinderMbCameraMouseLocked(
-                    injector = binderInj,
-                    action = MotionEvent.ACTION_DOWN,
-                    buttonState = MotionEvent.BUTTON_SECONDARY,
-                    actionButton = 0,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = mbCameraMouseDownTime,
-                    eventTime = dt,
-                    pressure = 1f
-                )
-                val pressOk = if (downOk) {
-                    dispatchBinderMbCameraMouseLocked(
-                        injector = binderInj,
-                        action = MotionEvent.ACTION_BUTTON_PRESS,
-                        buttonState = MotionEvent.BUTTON_SECONDARY,
-                        actionButton = MotionEvent.BUTTON_SECONDARY,
-                        x = mbCameraMouseX,
-                        y = mbCameraMouseY,
-                        downTime = mbCameraMouseDownTime,
-                        eventTime = dt,
-                        pressure = 1f
-                    )
-                } else {
-                    false
-                }
-                if (!downOk || !pressOk) {
-                    if (downOk) {
-                        dispatchBinderMbCameraMouseLocked(
-                            injector = binderInj,
-                            action = MotionEvent.ACTION_UP,
-                            buttonState = 0,
-                            actionButton = 0,
-                            x = mbCameraMouseX,
-                            y = mbCameraMouseY,
-                            downTime = mbCameraMouseDownTime,
-                            eventTime = maxOf(dt + 1L, SystemClock.uptimeMillis()),
-                            pressure = 0f
-                        )
-                    }
-                    isMbMouseCameraDragActive = false
-                    mbCameraMouseDownTime = 0L
-                    return@synchronized false
-                }
-            }
-
-            val candidateX = mbCameraMouseX + dx
-            val candidateY = mbCameraMouseY + dy
-            val atAnchor = kotlin.math.abs(mbCameraMouseX - safeAnchorX) < 0.5f &&
-                kotlin.math.abs(mbCameraMouseY - safeAnchorY) < 0.5f
-            val hitBoundary = !atAnchor && (
-                candidateX < safeMinX || candidateX > safeMaxX ||
-                    candidateY < safeMinY || candidateY > safeMaxY
-                )
-
-            if (hitBoundary) {
-                val prevDt = if (mbCameraMouseDownTime > 0L) mbCameraMouseDownTime else now
-                val upTime = maxOf(now, prevDt + 1L, lastMbCameraMouseEventTime)
-                dispatchBinderMbCameraMouseLocked(
-                    injector = binderInj,
-                    action = MotionEvent.ACTION_BUTTON_RELEASE,
-                    buttonState = 0,
-                    actionButton = MotionEvent.BUTTON_SECONDARY,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = prevDt,
-                    eventTime = upTime,
-                    pressure = 0f
-                )
-                dispatchBinderMbCameraMouseLocked(
-                    injector = binderInj,
-                    action = MotionEvent.ACTION_UP,
-                    buttonState = 0,
-                    actionButton = 0,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = prevDt,
-                    eventTime = upTime,
-                    pressure = 0f
-                )
-
-                SystemClock.sleep(MB_EDGE_RECENTER_PAUSE_MS)
-
-                val reDownTime = maxOf(SystemClock.uptimeMillis(), upTime + MB_EDGE_RECENTER_PAUSE_MS)
-                mbCameraMouseDownTime = reDownTime
-                mbCameraMouseX = safeAnchorX
-                mbCameraMouseY = safeAnchorY
-                val reDownOk = dispatchBinderMbCameraMouseLocked(
-                    injector = binderInj,
-                    action = MotionEvent.ACTION_DOWN,
-                    buttonState = MotionEvent.BUTTON_SECONDARY,
-                    actionButton = 0,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = reDownTime,
-                    eventTime = reDownTime,
-                    pressure = 1f
-                )
-                val rePressOk = if (reDownOk) {
-                    dispatchBinderMbCameraMouseLocked(
-                        injector = binderInj,
-                        action = MotionEvent.ACTION_BUTTON_PRESS,
-                        buttonState = MotionEvent.BUTTON_SECONDARY,
-                        actionButton = MotionEvent.BUTTON_SECONDARY,
-                        x = mbCameraMouseX,
-                        y = mbCameraMouseY,
-                        downTime = reDownTime,
-                        eventTime = reDownTime,
-                        pressure = 1f
-                    )
-                } else {
-                    false
-                }
-                if (!reDownOk || !rePressOk) {
-                    if (reDownOk) {
-                        dispatchBinderMbCameraMouseLocked(
-                            injector = binderInj,
-                            action = MotionEvent.ACTION_UP,
-                            buttonState = 0,
-                            actionButton = 0,
-                            x = mbCameraMouseX,
-                            y = mbCameraMouseY,
-                            downTime = reDownTime,
-                            eventTime = maxOf(reDownTime + 1L, SystemClock.uptimeMillis()),
-                            pressure = 0f
-                        )
-                    }
-                    lastMbCameraMouseEventTime = reDownTime
-                    isMbMouseCameraDragActive = false
-                    mbCameraMouseDownTime = 0L
-                    return@synchronized false
-                }
-
-                val moveTime = maxOf(SystemClock.uptimeMillis(), reDownTime + 1L)
-                lastMbCameraMouseEventTime = moveTime
-                mbCameraMouseX = (safeAnchorX + dx).coerceIn(safeMinX, safeMaxX)
-                mbCameraMouseY = (safeAnchorY + dy).coerceIn(safeMinY, safeMaxY)
-                dispatchBinderMbCameraMouseLocked(
-                    injector = binderInj,
-                    action = MotionEvent.ACTION_MOVE,
-                    buttonState = MotionEvent.BUTTON_SECONDARY,
-                    actionButton = 0,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = reDownTime,
-                    eventTime = moveTime,
-                    relX = dx,
-                    relY = dy,
-                    pressure = 1f
-                )
-            } else {
-                mbCameraMouseX = candidateX.coerceIn(safeMinX, safeMaxX)
-                mbCameraMouseY = candidateY.coerceIn(safeMinY, safeMaxY)
-                val dt = if (mbCameraMouseDownTime > 0L) mbCameraMouseDownTime else now
-                val evTime = maxOf(now, dt + 1L, lastMbCameraMouseEventTime)
-                lastMbCameraMouseEventTime = evTime
-                dispatchBinderMbCameraMouseLocked(
-                    injector = binderInj,
-                    action = MotionEvent.ACTION_MOVE,
-                    buttonState = MotionEvent.BUTTON_SECONDARY,
-                    actionButton = 0,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = dt,
-                    eventTime = evTime,
-                    relX = dx,
-                    relY = dy,
-                    pressure = 1f
-                )
-            }
-        }
-    }
-
     fun setCameraTouchDragActive(active: Boolean, anchorX: Float, anchorY: Float): Boolean {
         val svc = remoteService
         if (svc != null) {
@@ -1860,100 +1487,6 @@ class ShizukuBridge(private val context: Context) {
         return ok
     }
 
-    fun injectMbTouchDown(pointerId: Int, x: Float, y: Float): Boolean {
-        if (!isReadyOrConnecting()) return false
-        val safeSlot = if (pointerId in KeyEventMetadata.MB_PRIMARY_POINTER_ID..KeyEventMetadata.MB_POOL_MAX_POINTER_ID) {
-            pointerId
-        } else {
-            KeyEventMetadata.MB_PRIMARY_POINTER_ID
-        }
-        remoteService?.let { svc ->
-            try {
-                if (svc.injectMbTouchDown(safeSlot, x, y)) {
-                    recordSuccess("MB_DOWN #$safeSlot", remoteChannelLabel)
-                    return true
-                }
-            } catch (_: Throwable) {
-                remoteService = null
-                scheduleAutoReconnect("UserService lost during MB touch down")
-            }
-        }
-        val binderInj = directBinderInjector ?: createDirectBinderInjector().also { directBinderInjector = it }
-            ?: return false
-        val ok = virtualTouchDispatcher.down(safeSlot, x, y, SystemClock.uptimeMillis()) {
-            invokeBinderInject(binderInj, it)
-        }
-        if (ok) {
-            recordSuccess("MB_DOWN #$safeSlot", "ShizukuBinderWrapper (MB Touch)")
-        }
-        return ok
-    }
-
-    fun injectMbTouchMove(pointerId: Int, x: Float, y: Float): Boolean {
-        if (!isReadyOrConnecting()) return false
-        val safeSlot = if (pointerId in KeyEventMetadata.MB_PRIMARY_POINTER_ID..KeyEventMetadata.MB_POOL_MAX_POINTER_ID) {
-            pointerId
-        } else {
-            KeyEventMetadata.MB_PRIMARY_POINTER_ID
-        }
-        remoteService?.let { svc ->
-            try {
-                if (svc.injectMbTouchMove(safeSlot, x, y)) return true
-            } catch (_: Throwable) {
-                remoteService = null
-                scheduleAutoReconnect("UserService lost during MB touch move")
-            }
-        }
-        val binderInj = directBinderInjector ?: return false
-        return virtualTouchDispatcher.move(safeSlot, x, y, SystemClock.uptimeMillis()) {
-            invokeBinderInject(binderInj, it)
-        }
-    }
-
-    fun injectMbTouchUp(pointerId: Int, x: Float, y: Float): Boolean {
-        if (!isReadyOrConnecting()) return false
-        val safeSlot = if (pointerId in KeyEventMetadata.MB_PRIMARY_POINTER_ID..KeyEventMetadata.MB_POOL_MAX_POINTER_ID) {
-            pointerId
-        } else {
-            KeyEventMetadata.MB_PRIMARY_POINTER_ID
-        }
-        remoteService?.let { svc ->
-            try {
-                if (svc.injectMbTouchUp(safeSlot, x, y)) {
-                    recordSuccess("MB_UP #$safeSlot", remoteChannelLabel)
-                    return true
-                }
-            } catch (_: Throwable) {
-                remoteService = null
-                scheduleAutoReconnect("UserService lost during MB touch up")
-            }
-        }
-        val binderInj = directBinderInjector ?: return false
-        val ok = virtualTouchDispatcher.up(safeSlot, x, y, SystemClock.uptimeMillis()) {
-            invokeBinderInject(binderInj, it)
-        }
-        if (ok) {
-            recordSuccess("MB_UP #$safeSlot", "ShizukuBinderWrapper (MB Touch)")
-        }
-        return ok
-    }
-
-    fun releaseMbPointers(): Boolean {
-        val svc = remoteService
-        if (svc != null) {
-            val ok = runCatching { svc.releaseMbPointers() }.getOrDefault(false)
-            virtualTouchDispatcher.clearLocalState()
-            if (ok) return true
-        }
-        val binderInj = directBinderInjector ?: run {
-            virtualTouchDispatcher.clearLocalState()
-            return false
-        }
-        return virtualTouchDispatcher.releaseMbPointers(SystemClock.uptimeMillis()) {
-            invokeBinderInject(binderInj, it)
-        }
-    }
-
     // ==================== DIRECT BINDER FALLBACK HELPERS ====================
 
     private fun createDirectBinderInjector(): BinderInjector? {
@@ -2164,59 +1697,6 @@ class ShizukuBridge(private val context: Context) {
         }
     }
 
-    private fun dispatchBinderMbCameraMouseLocked(
-        injector: BinderInjector,
-        action: Int,
-        buttonState: Int,
-        actionButton: Int,
-        x: Float,
-        y: Float,
-        downTime: Long,
-        eventTime: Long,
-        relX: Float = 0f,
-        relY: Float = 0f,
-        pressure: Float = if (buttonState != 0) 1f else 0f
-    ): Boolean {
-        val prop = mbCameraPointerProps[0]
-        prop.id = MB_CAMERA_MOUSE_POINTER_ID
-        prop.toolType = MotionEvent.TOOL_TYPE_MOUSE
-
-        val coords = mbCameraPointerCoords[0]
-        coords.clear()
-        coords.x = x
-        coords.y = y
-        coords.pressure = pressure
-        coords.size = 0f
-        if (relX != 0f) coords.setAxisValue(MotionEvent.AXIS_RELATIVE_X, relX)
-        if (relY != 0f) coords.setAxisValue(MotionEvent.AXIS_RELATIVE_Y, relY)
-
-        val event = MotionEvent.obtain(
-            downTime,
-            eventTime,
-            action,
-            1,
-            mbCameraPointerProps,
-            mbCameraPointerCoords,
-            0,
-            buttonState,
-            1f,
-            1f,
-            MOUSE_DEVICE_ID,
-            0,
-            InputDevice.SOURCE_MOUSE,
-            0
-        )
-        applyDefaultDisplayId(event)
-        if (actionButton != 0) {
-            runCatching { setActionButtonMethod?.invoke(event, actionButton) }
-        }
-        return try {
-            invokeBinderInject(injector, event)
-        } finally {
-            event.recycle()
-        }
-    }
-
     private fun dispatchBinderCameraTouchLocked(
         injector: BinderInjector,
         action: Int,
@@ -2298,38 +1778,6 @@ class ShizukuBridge(private val context: Context) {
             cameraPointerActive = false
             streamDownTime = 0L
         }
-        synchronized(mbCameraMouseLock) {
-            if (isMbMouseCameraDragActive) {
-                val dt = if (mbCameraMouseDownTime > 0L) mbCameraMouseDownTime else now
-                val upTime = maxOf(now, dt + 1L, lastMbCameraMouseEventTime)
-                runCatching {
-                    dispatchBinderMbCameraMouseLocked(
-                        injector = binderInj,
-                        action = MotionEvent.ACTION_BUTTON_RELEASE,
-                        buttonState = 0,
-                        actionButton = MotionEvent.BUTTON_SECONDARY,
-                        x = mbCameraMouseX,
-                        y = mbCameraMouseY,
-                        downTime = dt,
-                        eventTime = upTime,
-                        pressure = 0f
-                    )
-                    dispatchBinderMbCameraMouseLocked(
-                        injector = binderInj,
-                        action = MotionEvent.ACTION_UP,
-                        buttonState = 0,
-                        actionButton = 0,
-                        x = mbCameraMouseX,
-                        y = mbCameraMouseY,
-                        downTime = dt,
-                        eventTime = upTime,
-                        pressure = 0f
-                    )
-                }
-            }
-            isMbMouseCameraDragActive = false
-            mbCameraMouseDownTime = 0L
-        }
         synchronized(cameraTouchLock) {
             isCameraTouchActive = false
             cameraTouchDownTime = 0L
@@ -2337,146 +1785,84 @@ class ShizukuBridge(private val context: Context) {
         runCatching {
             virtualTouchDispatcher.releaseAllPointers(now) { invokeBinderInject(binderInj, it) }
         }
-        synchronized(mcMouseLock) {
-            val specs = mcStateMachine.planReset(now)
-            for (spec in specs) {
-                runCatching { dispatchBinderMcSpecLocked(binderInj, spec) }
-            }
-        }
     }
 
     // ==================== ISOLATED M-C AUTHENTIC MOUSE CURSOR (pointerId = 3) ====================
 
-    fun mcMouseMove(x: Float, y: Float, dx: Float, dy: Float): Boolean {
-        val svc = remoteService
-        if (svc != null) {
-            val ok = try {
-                svc.mcMouseMove(x, y, dx, dy)
-            } catch (_: Throwable) {
-                remoteService = null
-                scheduleAutoReconnect("UserService lost during mcMouseMove")
-                false
+    private fun getAliveMcService(caller: String): IShizukuInputService? {
+        val svc = remoteService ?: run {
+            if (overlaySessionActive) {
+                scheduleAutoReconnect("UserService unbound during $caller")
             }
-            if (ok) return true
+            return null
         }
-        val binder = directBinderInjector ?: createDirectBinderInjector()?.also { directBinderInjector = it } ?: return false
-        return synchronized(mcMouseLock) {
-            val specs = mcStateMachine.planMove(x, y, dx, dy, SystemClock.uptimeMillis())
-            var allOk = specs.isNotEmpty()
-            for (spec in specs) {
-                if (!dispatchBinderMcSpecLocked(binder, spec)) {
-                    allOk = false
-                }
+        val alive = try {
+            svc.asBinder()?.isBinderAlive == true
+        } catch (t: Throwable) {
+            Log.e(TAG, "Binder liveness check failed during $caller", t)
+            false
+        }
+        if (!alive) {
+            remoteService = null
+            if (overlaySessionActive) {
+                scheduleAutoReconnect("UserService binder dead during $caller")
             }
-            allOk
+            return null
+        }
+        return svc
+    }
+
+    fun mcMouseMove(x: Float, y: Float, dx: Float, dy: Float): Boolean {
+        val svc = getAliveMcService("mcMouseMove") ?: return false
+        return try {
+            svc.mcMouseMove(x, y, dx, dy)
+        } catch (t: Throwable) {
+            Log.e(TAG, "mcMouseMove AIDL call failed", t)
+            remoteService = null
+            if (overlaySessionActive) {
+                scheduleAutoReconnect("UserService lost during mcMouseMove")
+            }
+            false
         }
     }
 
     fun mcMouseButton(button: Int, pressed: Boolean, x: Float, y: Float): Boolean {
-        val svc = remoteService
-        if (svc != null) {
-            val ok = try {
-                svc.mcMouseButton(button, pressed, x, y)
-            } catch (_: Throwable) {
-                remoteService = null
+        val svc = getAliveMcService("mcMouseButton") ?: return false
+        return try {
+            svc.mcMouseButton(button, pressed, x, y)
+        } catch (t: Throwable) {
+            Log.e(TAG, "mcMouseButton AIDL call failed", t)
+            remoteService = null
+            if (overlaySessionActive) {
                 scheduleAutoReconnect("UserService lost during mcMouseButton")
-                false
             }
-            if (ok) return true
-        }
-        val binder = directBinderInjector ?: createDirectBinderInjector()?.also { directBinderInjector = it } ?: return false
-        return synchronized(mcMouseLock) {
-            val specs = mcStateMachine.planButton(button, pressed, x, y, SystemClock.uptimeMillis())
-            if (specs.isEmpty()) return true
-            var allOk = true
-            for (spec in specs) {
-                val ok = dispatchBinderMcSpecLocked(binder, spec)
-                if (!ok) {
-                    allOk = false
-                    if (pressed && (spec.action == MotionEvent.ACTION_DOWN || spec.action == MotionEvent.ACTION_BUTTON_PRESS)) {
-                        mcStateMachine.rollbackLastFailedDown()
-                        break
-                    }
-                }
-            }
-            allOk
+            false
         }
     }
 
     fun mcMouseScroll(x: Float, y: Float, vScroll: Float): Boolean {
-        val svc = remoteService
-        if (svc != null) {
-            val ok = try {
-                svc.mcMouseScroll(x, y, vScroll)
-            } catch (_: Throwable) {
-                remoteService = null
+        val svc = getAliveMcService("mcMouseScroll") ?: return false
+        return try {
+            svc.mcMouseScroll(x, y, vScroll)
+        } catch (t: Throwable) {
+            Log.e(TAG, "mcMouseScroll AIDL call failed", t)
+            remoteService = null
+            if (overlaySessionActive) {
                 scheduleAutoReconnect("UserService lost during mcMouseScroll")
-                false
             }
-            if (ok) return true
-        }
-        val binder = directBinderInjector ?: createDirectBinderInjector()?.also { directBinderInjector = it } ?: return false
-        return synchronized(mcMouseLock) {
-            val spec = mcStateMachine.planScroll(x, y, vScroll, SystemClock.uptimeMillis()) ?: return false
-            dispatchBinderMcSpecLocked(binder, spec)
+            false
         }
     }
 
     fun mcMouseReset() {
-        val svc = remoteService
-        if (svc != null) {
-            runCatching { svc.mcMouseReset() }
-        }
-        val binder = directBinderInjector
-        synchronized(mcMouseLock) {
-            val specs = mcStateMachine.planReset(SystemClock.uptimeMillis())
-            if (binder != null) {
-                for (spec in specs) {
-                    runCatching { dispatchBinderMcSpecLocked(binder, spec) }
-                }
+        val svc = remoteService ?: return
+        try {
+            if (svc.asBinder()?.isBinderAlive == true) {
+                svc.mcMouseReset()
             }
-        }
-    }
-
-    private fun dispatchBinderMcSpecLocked(injector: BinderInjector, spec: McMouseEventSpec): Boolean {
-        val prop = mcPointerProps[0]
-        prop.id = spec.pointerId
-        prop.toolType = spec.toolType
-
-        val coords = mcPointerCoords[0]
-        coords.clear()
-        coords.x = spec.x
-        coords.y = spec.y
-        coords.pressure = spec.pressure
-        coords.size = 0f
-        if (spec.relX != 0f) coords.setAxisValue(MotionEvent.AXIS_RELATIVE_X, spec.relX)
-        if (spec.relY != 0f) coords.setAxisValue(MotionEvent.AXIS_RELATIVE_Y, spec.relY)
-        if (spec.vScroll != 0f) coords.setAxisValue(MotionEvent.AXIS_VSCROLL, spec.vScroll)
-
-        val event = MotionEvent.obtain(
-            spec.downTime,
-            spec.eventTime,
-            spec.action,
-            1,
-            mcPointerProps,
-            mcPointerCoords,
-            0,
-            spec.buttonState,
-            1f,
-            1f,
-            McCursorProtocol.MC_DEVICE_ID,
-            0,
-            spec.source,
-            0
-        )
-        applyDefaultDisplayId(event)
-        if (spec.actionButton != 0) {
-            runCatching { setActionButtonMethod?.invoke(event, spec.actionButton) }
-        }
-        return try {
-            invokeBinderInject(injector, event)
-        } finally {
-            event.recycle()
+        } catch (t: Throwable) {
+            Log.e(TAG, "mcMouseReset AIDL call failed", t)
+            remoteService = null
         }
     }
 
@@ -2522,6 +1908,7 @@ class ShizukuBridge(private val context: Context) {
     }
 
     companion object {
+        private const val TAG = "ShizukuBridge"
         const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 4201
         private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
@@ -2533,9 +1920,7 @@ class ShizukuBridge(private val context: Context) {
         private const val CLICK_POINTER_INDEX = 1
         private const val CAMERA_TOUCH_POINTER_ID = KeyEventMetadata.CAMERA_TOUCH_POINTER_ID
         private const val VIRTUAL_TOUCH_POINTER_ID = KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID
-        private const val MB_CAMERA_MOUSE_POINTER_ID = KeyEventMetadata.MB_CAMERA_MOUSE_POINTER_ID
         private const val EDGE_RECENTER_PAUSE_MS = 10L
-        private const val MB_EDGE_RECENTER_PAUSE_MS = 8L
         private val MOUSE_BUTTON_MASKS = intArrayOf(
             MotionEvent.BUTTON_PRIMARY,
             MotionEvent.BUTTON_SECONDARY,

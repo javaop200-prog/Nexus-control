@@ -5,6 +5,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import android.view.MotionEvent
 import com.example.input.ShizukuBridge
 import java.util.concurrent.CountDownLatch
@@ -15,7 +16,7 @@ import java.util.concurrent.TimeUnit
  *
  * Runs all `ShizukuBridge.mcMouse*` IPC calls on a single isolated `HandlerThread`
  * (`nexus-mc-mouse`) with VSync-paced move coalescing so hover moves and drags stay silky smooth
- * at 60/120Hz without ever blocking the main UI thread or contending with MA/MB pointers.
+ * at 60/120Hz without ever blocking the main UI thread or contending with MA pointers.
  */
 class McCursorEngine(
     private val shizukuBridge: ShizukuBridge,
@@ -139,7 +140,12 @@ class McCursorEngine(
             if (released) return@post
 
             pendingClickReleaseRunnables.remove(button)?.let { workerHandler.removeCallbacks(it) }
-            val pressedOk = shizukuBridge.mcMouseButton(button, pressed = true, x = targetX, y = targetY)
+            val pressedOk = try {
+                shizukuBridge.mcMouseButton(button, pressed = true, x = targetX, y = targetY)
+            } catch (t: Throwable) {
+                Log.e(TAG, "MC clickPulse press failed", t)
+                false
+            }
             if (!pressedOk) {
                 if (activeButtonMask == 0) {
                     notifyPassThroughAsync(false)
@@ -151,7 +157,11 @@ class McCursorEngine(
             val releaseRunnable = Runnable {
                 pendingClickReleaseRunnables.remove(button)
                 if (released) return@Runnable
-                shizukuBridge.mcMouseButton(button, pressed = false, x = cursorX, y = cursorY)
+                try {
+                    shizukuBridge.mcMouseButton(button, pressed = false, x = cursorX, y = cursorY)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "MC clickPulse release failed", t)
+                }
                 val nextMask = activeButtonMask and button.inv()
                 updateActiveButtonMask(nextMask)
                 if (nextMask == 0) {
@@ -179,7 +189,12 @@ class McCursorEngine(
                 if (released) return@post
             }
 
-            val ok = shizukuBridge.mcMouseButton(button, pressed = pressed, x = targetX, y = targetY)
+            val ok = try {
+                shizukuBridge.mcMouseButton(button, pressed = pressed, x = targetX, y = targetY)
+            } catch (t: Throwable) {
+                Log.e(TAG, "MC setButton($button, $pressed) failed", t)
+                false
+            }
             if (pressed) {
                 if (ok) {
                     updateActiveButtonMask(activeButtonMask or button)
@@ -209,7 +224,11 @@ class McCursorEngine(
                 runCatching { Thread.sleep(settleMs) }
                 if (released) return@post
             }
-            shizukuBridge.mcMouseScroll(targetX, targetY, vScroll)
+            try {
+                shizukuBridge.mcMouseScroll(targetX, targetY, vScroll)
+            } catch (t: Throwable) {
+                Log.e(TAG, "MC scroll failed", t)
+            }
             if (activeButtonMask == 0) {
                 notifyPassThroughAsync(false)
             }
@@ -227,7 +246,11 @@ class McCursorEngine(
         workerHandler.removeCallbacks(flushMoveRunnable)
         workerHandler.post {
             cancelPendingClickReleases()
-            shizukuBridge.mcMouseReset()
+            try {
+                shizukuBridge.mcMouseReset()
+            } catch (t: Throwable) {
+                Log.e(TAG, "MC resetAsync failed", t)
+            }
             updateActiveButtonMask(0)
             notifyPassThroughAsync(false)
         }
@@ -246,7 +269,11 @@ class McCursorEngine(
         val posted = workerHandler.post {
             try {
                 cancelPendingClickReleases()
-                shizukuBridge.mcMouseReset()
+                try {
+                    shizukuBridge.mcMouseReset()
+                } catch (t: Throwable) {
+                    Log.e(TAG, "MC resetAndAwait failed", t)
+                }
                 updateActiveButtonMask(0)
             } finally {
                 latch.countDown()
@@ -295,7 +322,11 @@ class McCursorEngine(
             }
         }
         if (shouldSend && !released) {
-            shizukuBridge.mcMouseMove(x, y, dx, dy)
+            try {
+                shizukuBridge.mcMouseMove(x, y, dx, dy)
+            } catch (t: Throwable) {
+                Log.e(TAG, "MC move failed", t)
+            }
         }
     }
 
@@ -323,6 +354,7 @@ class McCursorEngine(
     }
 
     companion object {
+        private const val TAG = "NexusMC_Engine"
         const val LEFT_BUTTON = MotionEvent.BUTTON_PRIMARY
         const val RIGHT_BUTTON = MotionEvent.BUTTON_SECONDARY
         const val MIDDLE_BUTTON = MotionEvent.BUTTON_TERTIARY

@@ -15,7 +15,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -32,7 +31,7 @@ import com.example.ui.theme.JetBrainsMonoFamily
 
 /**
  * Pinned, non-draggable Compose Mode Cycle Button for in-app HUD Sandbox & editor overlays.
- * Matches the native floating Mode Cycle Button (`M-A`, `M-B`, `M-C`).
+ * Matches the native floating Mode Cycle Button (`M-A`, `M-C`).
  */
 @Composable
 fun PinnedModeCycleButton(
@@ -61,13 +60,6 @@ fun PinnedModeCycleButton(
             iconColor = Color.White
             accentFill = Color(0xFFE5E5EA)
             labelColor = Color.White
-        }
-        inputMode == OverlayInputMode.MODE_B_TOUCH_DRAG -> {
-            bgColor = Color(0xF015241F)
-            borderColor = Color(0xFF00E5A3)
-            iconColor = Color(0xFF00E5A3)
-            accentFill = Color(0xFF66FFD1)
-            labelColor = Color(0xFF00E5A3)
         }
         else -> {
             bgColor = Color(0xF21A2433)
@@ -119,29 +111,6 @@ fun PinnedModeCycleButton(
                         drawLine(iconColor, Offset(cx + r * 0.45f, cy), Offset(cx + r + tick, cy), strokeW, StrokeCap.Round)
                         drawLine(iconColor, Offset(cx, cy - r - tick), Offset(cx, cy - r * 0.45f), strokeW, StrokeCap.Round)
                         drawLine(iconColor, Offset(cx, cy + r * 0.45f), Offset(cx, cy + r + tick), strokeW, StrokeCap.Round)
-                    }
-                    OverlayInputMode.MODE_B_TOUCH_DRAG -> {
-                        val r = w * 0.30f
-                        drawArc(
-                            color = iconColor,
-                            startAngle = -200f,
-                            sweepAngle = 230f,
-                            useCenter = false,
-                            topLeft = Offset(cx - r, cy - r),
-                            size = Size(r * 2f, r * 2f),
-                            style = Stroke(width = strokeW, cap = StrokeCap.Round)
-                        )
-                        drawCircle(
-                            color = accentFill,
-                            radius = 2.2.dp.toPx(),
-                            center = Offset(cx + r * 0.78f, cy + r * 0.25f)
-                        )
-                        drawCircle(
-                            color = iconColor,
-                            radius = 2.0.dp.toPx(),
-                            center = Offset(cx, cy),
-                            style = Stroke(width = strokeW * 0.85f)
-                        )
                     }
                     OverlayInputMode.MODE_C_VIRTUAL_MOUSE -> {
                         val sz = minOf(w, h) * 0.78f

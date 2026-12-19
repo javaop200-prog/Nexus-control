@@ -199,14 +199,17 @@ enum class CameraLookMode(
 ) {
     NATIVE_MOUSE(
         displayName = "Native Mouse Mode (Classic)",
-        shortLabel = "Mode A: Mouse",
+        shortLabel = "M-A: Mouse",
         description = "Smooth relative mouse & pointer-capture camera look for native keyboard/mouse games (Minecraft)"
-    ),
-    TOUCH_DRAG(
-        displayName = "Universal Touch-Drag Mode",
-        shortLabel = "Mode B: Touch",
-        description = "Anti-fluctuation right-half virtual touch-drag for touch-based 3D games (Roblox)"
-    )
+    );
+
+    companion object {
+        /** Backward-compatible parser: legacy `TOUCH_DRAG` / `M-B` / `MB` safely fall back to [NATIVE_MOUSE]. */
+        fun fromStorageValue(raw: String?): CameraLookMode {
+            if (raw.isNullOrBlank()) return NATIVE_MOUSE
+            return runCatching { valueOf(raw.trim().uppercase()) }.getOrDefault(NATIVE_MOUSE)
+        }
+    }
 }
 
 enum class OverlayInputMode(
@@ -221,12 +224,6 @@ enum class OverlayInputMode(
         cursorMode = CursorMode.CAMERA,
         cameraLookMode = CameraLookMode.NATIVE_MOUSE
     ),
-    MODE_B_TOUCH_DRAG(
-        badgeLabel = "M-B",
-        displayName = "Universal Touch-Drag Mode",
-        cursorMode = CursorMode.CAMERA,
-        cameraLookMode = CameraLookMode.TOUCH_DRAG
-    ),
     MODE_C_VIRTUAL_MOUSE(
         badgeLabel = "M-C",
         displayName = "Normal Virtual Mouse Mode",
@@ -235,9 +232,20 @@ enum class OverlayInputMode(
     );
 
     fun next(): OverlayInputMode = when (this) {
-        MODE_A_NATIVE_MOUSE -> MODE_B_TOUCH_DRAG
-        MODE_B_TOUCH_DRAG -> MODE_C_VIRTUAL_MOUSE
+        MODE_A_NATIVE_MOUSE -> MODE_C_VIRTUAL_MOUSE
         MODE_C_VIRTUAL_MOUSE -> MODE_A_NATIVE_MOUSE
+    }
+
+    companion object {
+        /** Backward-compatible parser: legacy `MODE_B_TOUCH_DRAG` / `M-B` / `MB` safely fall back to [MODE_A_NATIVE_MOUSE]. */
+        fun fromStorageValue(raw: String?): OverlayInputMode {
+            if (raw.isNullOrBlank()) return MODE_A_NATIVE_MOUSE
+            val normalized = raw.trim().uppercase()
+            return when (normalized) {
+                "M-C", "MC", "VISIBLE", "MODE_C_VIRTUAL_MOUSE" -> MODE_C_VIRTUAL_MOUSE
+                else -> MODE_A_NATIVE_MOUSE
+            }
+        }
     }
 }
 
@@ -293,16 +301,13 @@ data class OverlaySettings(
 ) {
     fun resolveOverlayInputMode(): OverlayInputMode = when {
         cursorMode == CursorMode.VISIBLE -> OverlayInputMode.MODE_C_VIRTUAL_MOUSE
-        cameraLookMode == CameraLookMode.TOUCH_DRAG -> OverlayInputMode.MODE_B_TOUCH_DRAG
         else -> OverlayInputMode.MODE_A_NATIVE_MOUSE
     }
 
     /**
-     * Resolves the runtime input routing policy cleanly isolating:
+     * Resolves the runtime input routing policy isolating:
      *  - Minecraft Native Mouse (Mode A): untouched relative mouse look (`NATIVE_MOUSE`).
-     *  - Universal PC-Mode Camera Orbit (Mode B): strictly `SOURCE_MOUSE` / `TOOL_TYPE_MOUSE`
-     *    right-click orbit drag (zero `SOURCE_TOUCHSCREEN` / `TOOL_TYPE_FINGER` injection).
-     *  - Normal Cursor (Mode C) & Keyboard Mode (`!virtualCursorEnabled`): suppresses background
+     *  - Virtual Mouse Cursor (Mode C) & Keyboard Mode (`!virtualCursorEnabled`): suppresses background
      *    touch-drag injection while routing pointer events cleanly via `SOURCE_MOUSE`.
      */
     fun resolveInputRoutingPolicy(
@@ -312,10 +317,8 @@ data class OverlaySettings(
         val cursorActive = !isEditMode && isHudVisible && virtualCursorEnabled
         val isCameraActive = cursorActive && cursorMode == CursorMode.CAMERA
         val minecraftNativeMouse = isCameraActive && cameraLookMode == CameraLookMode.NATIVE_MOUSE
-        val universalMbMouseOrbit = isCameraActive && cameraLookMode == CameraLookMode.TOUCH_DRAG
         return OverlayInputRoutingPolicy(
             isMinecraftNativeMouseActive = minecraftNativeMouse,
-            universalTouchDragEnabled = universalMbMouseOrbit,
             suppressBackgroundTouchDrag = true,
             suppressMouseEventsForTouchCamera = false,
             useSourceMousePointers = true
@@ -330,7 +333,6 @@ data class OverlaySettings(
 
 data class OverlayInputRoutingPolicy(
     val isMinecraftNativeMouseActive: Boolean,
-    val universalTouchDragEnabled: Boolean,
     val suppressBackgroundTouchDrag: Boolean,
     val suppressMouseEventsForTouchCamera: Boolean,
     val useSourceMousePointers: Boolean

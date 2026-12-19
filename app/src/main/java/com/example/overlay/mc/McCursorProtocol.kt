@@ -11,7 +11,7 @@ import com.example.input.KeyEventMetadata
  * Guarantees:
  * - Single dedicated, consistent [MC_POINTER_ID] (`3`) across EVERY emitted event
  *   (`HOVER_ENTER`, `HOVER_MOVE`, `DOWN`, `BUTTON_PRESS`, `MOVE`, `BUTTON_RELEASE`,
- *   `UP`, `HOVER_EXIT`, `SCROLL`) — completely isolated from MA (`0`, `1`) and MB (`2`, `10..15`).
+ *   `UP`, `HOVER_EXIT`, `SCROLL`) — completely isolated from MA (`0`, `1`) and virtual touch (`8`, `9`).
  * - Strictly `InputDevice.SOURCE_MOUSE` and `MotionEvent.TOOL_TYPE_MOUSE` (zero `SOURCE_TOUCHSCREEN`).
  * - Monotonic `eventTime` values and preserved `downTime` from `ACTION_DOWN` through `ACTION_UP`.
  * - Proper `ACTION_DOWN` -> `ACTION_BUTTON_PRESS` (`BUTTON_PRIMARY` / `BUTTON_SECONDARY` /

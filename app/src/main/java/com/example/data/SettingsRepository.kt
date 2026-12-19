@@ -60,9 +60,7 @@ class SettingsRepository(private val context: Context) {
             cursorMode = prefs[Keys.CURSOR_MODE]
                 ?.let { runCatching { CursorMode.valueOf(it) }.getOrNull() }
                 ?: CursorMode.CAMERA,
-            cameraLookMode = prefs[Keys.CAMERA_LOOK_MODE]
-                ?.let { runCatching { CameraLookMode.valueOf(it) }.getOrNull() }
-                ?: CameraLookMode.NATIVE_MOUSE,
+            cameraLookMode = CameraLookMode.fromStorageValue(prefs[Keys.CAMERA_LOOK_MODE]),
             virtualCursorSpeed = (prefs[Keys.VIRTUAL_CURSOR_SPEED] ?: 1.0f).coerceIn(0.1f, 5.0f),
             virtualCursorSizeDp = (prefs[Keys.VIRTUAL_CURSOR_SIZE] ?: 24f).coerceIn(14f, 44f),
             mouseAccelerationEnabled = prefs[Keys.MOUSE_ACCEL_ENABLED] ?: true,

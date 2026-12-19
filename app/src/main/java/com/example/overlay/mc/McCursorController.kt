@@ -1,8 +1,11 @@
 package com.example.overlay.mc
 
 import android.content.Context
+import android.graphics.Point
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -12,12 +15,17 @@ import com.example.input.ShizukuBridge
  * Self-contained lifecycle and window coordinator for the rebuilt Mode C (MC) authentic virtual
  * mouse cursor.
  *
- * Keeps:
- * - [McCursorOverlayView] ALWAYS `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE` at the top Z-order
- *   so the cursor arrow stays visible while never intercepting touches or focus.
- * - [McTouchInputSurfaceView] mounted strictly below interactive overlay controls and toggled to
- *   `FLAG_NOT_TOUCHABLE` during injected button clicks/drags/scrolls so `SOURCE_MOUSE` events
- *   reach the game window underneath cleanly.
+ * Guarantees:
+ * - ALL `WindowManager` mutations (`addView`, `updateViewLayout`, `removeView`) and view updates
+ *   execute strictly on the Main thread (`Looper.getMainLooper()`), always verifying
+ *   `view.isAttachedToWindow` before updating or removing, and wrapped in `try-catch (Throwable)`.
+ * - [McCursorOverlayView] is ALWAYS `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE |
+ *   FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS` at the top Z-order.
+ * - Screen bounds are resolved via `WindowManager.maximumWindowMetrics.bounds` on API 30+ (with
+ *   safe fallback for older APIs) so cursor `(x, y)` stays strictly clamped in both portrait and
+ *   landscape orientations.
+ * - [McTouchInputSurfaceView] sits strictly below interactive overlay controls and switches to
+ *   `FLAG_NOT_TOUCHABLE` while authentic `SOURCE_MOUSE` clicks/drags/scrolls are injected.
  */
 class McCursorController(
     private val context: Context,
@@ -30,10 +38,14 @@ class McCursorController(
     private var cursorView: McCursorOverlayView? = null
     private var touchSurfaceView: McTouchInputSurfaceView? = null
     private var touchSurfacePassThrough = false
+    @Volatile
     private var isActive = false
+    @Volatile
     private var isDestroyed = false
 
+    @Volatile
     private var screenWidthPx = 1280
+    @Volatile
     private var screenHeightPx = 720
     private var cursorSizeDp = 26f
     private var sensitivity = 1.1f
@@ -43,14 +55,16 @@ class McCursorController(
 
     private val passThroughWatchdogRunnable = Runnable {
         if (isActive && touchSurfacePassThrough && !engine.hasActiveButtons()) {
-            setTouchSurfacePassThrough(false)
+            setTouchSurfacePassThroughOnMain(false)
         }
     }
 
     private val engine = McCursorEngine(
         shizukuBridge = shizukuBridge,
         onActiveButtonsChanged = { mask ->
-            cursorView?.setActiveButtons(mask)
+            runOnMain {
+                cursorView?.setActiveButtons(mask)
+            }
         },
         onPassThroughRequired = { active ->
             handlePassThroughRequest(active)
@@ -70,36 +84,49 @@ class McCursorController(
         initialY: Float? = null
     ) {
         if (isDestroyed) return
-        screenWidthPx = screenWidth.coerceAtLeast(1)
-        screenHeightPx = screenHeight.coerceAtLeast(1)
-        this.cursorSizeDp = cursorSizeDp
-        this.sensitivity = sensitivity
-        this.accelerationEnabled = accelerationEnabled
-        this.accelerationStrength = accelerationStrength
-        this.smoothingAmount = smoothingAmount
+        runOnMain {
+            if (isDestroyed) return@runOnMain
+            val (resolvedW, resolvedH) = resolveScreenBoundsPx(screenWidth, screenHeight)
+            screenWidthPx = resolvedW
+            screenHeightPx = resolvedH
+            this.cursorSizeDp = cursorSizeDp
+            this.sensitivity = sensitivity
+            this.accelerationEnabled = accelerationEnabled
+            this.accelerationStrength = accelerationStrength
+            this.smoothingAmount = smoothingAmount
 
-        engine.setScreenBounds(screenWidthPx, screenHeightPx)
-        engine.setFrameIntervalMs(frameIntervalMs)
+            engine.setScreenBounds(screenWidthPx, screenHeightPx)
+            engine.setFrameIntervalMs(frameIntervalMs)
 
-        val startX = initialX ?: if (isActive) engine.cursorX else screenWidthPx * 0.5f
-        val startY = initialY ?: if (isActive) engine.cursorY else screenHeightPx * 0.5f
-        engine.syncCursorPosition(startX, startY)
+            val startX = initialX ?: if (isActive) engine.cursorX else screenWidthPx * 0.5f
+            val startY = initialY ?: if (isActive) engine.cursorY else screenHeightPx * 0.5f
+            engine.syncCursorPosition(startX, startY)
 
-        ensureTouchSurfaceAttached()
-        ensureCursorViewAttached()
-        applySettingsToViews()
+            val surfaceNewlyAdded = ensureTouchSurfaceAttachedOnMain()
+            ensureCursorViewAttachedOnMain()
+            applySettingsToViewsOnMain()
 
-        touchSurfaceView?.visibility = View.VISIBLE
-        cursorView?.visibility = View.VISIBLE
-        cursorView?.reposition(engine.cursorX, engine.cursorY)
-        setTouchSurfacePassThrough(false)
+            try {
+                touchSurfaceView?.visibility = View.VISIBLE
+                cursorView?.visibility = View.VISIBLE
+                cursorView?.reposition(engine.cursorX, engine.cursorY)
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed updating MC cursor view visibility/position on activate", t)
+            }
+            setTouchSurfacePassThroughOnMain(false)
 
-        if (!isActive) {
-            isActive = true
-            onRaiseOverlayControlsAboveTouchLayer()
-            ensureCursorViewOnTop()
-            // Send initial hover anchor so games immediately detect the authentic cursor position.
-            engine.queueMove(engine.cursorX, engine.cursorY, 0f, 0f)
+            if (!isActive) {
+                isActive = true
+                if (surfaceNewlyAdded) {
+                    onRaiseOverlayControlsAboveTouchLayer()
+                }
+                ensureCursorViewOnTopOnMain()
+                // Send initial hover anchor so games immediately detect the authentic cursor position.
+                engine.queueMove(engine.cursorX, engine.cursorY, 0f, 0f)
+            } else if (surfaceNewlyAdded) {
+                onRaiseOverlayControlsAboveTouchLayer()
+                ensureCursorViewOnTopOnMain()
+            }
         }
     }
 
@@ -111,20 +138,29 @@ class McCursorController(
         smoothingAmount: Float,
         frameIntervalMs: Long
     ) {
-        this.cursorSizeDp = cursorSizeDp
-        this.sensitivity = sensitivity
-        this.accelerationEnabled = accelerationEnabled
-        this.accelerationStrength = accelerationStrength
-        this.smoothingAmount = smoothingAmount
-        engine.setFrameIntervalMs(frameIntervalMs)
-        applySettingsToViews()
+        runOnMain {
+            this.cursorSizeDp = cursorSizeDp
+            this.sensitivity = sensitivity
+            this.accelerationEnabled = accelerationEnabled
+            this.accelerationStrength = accelerationStrength
+            this.smoothingAmount = smoothingAmount
+            engine.setFrameIntervalMs(frameIntervalMs)
+            applySettingsToViewsOnMain()
+        }
     }
 
     fun onScreenDimensionsChanged(width: Int, height: Int) {
-        screenWidthPx = width.coerceAtLeast(1)
-        screenHeightPx = height.coerceAtLeast(1)
-        engine.setScreenBounds(screenWidthPx, screenHeightPx)
-        cursorView?.reposition(engine.cursorX, engine.cursorY)
+        runOnMain {
+            val (resolvedW, resolvedH) = resolveScreenBoundsPx(width, height)
+            screenWidthPx = resolvedW
+            screenHeightPx = resolvedH
+            engine.setScreenBounds(screenWidthPx, screenHeightPx)
+            try {
+                cursorView?.reposition(engine.cursorX, engine.cursorY)
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed repositioning MC cursor on bounds change", t)
+            }
+        }
     }
 
     fun isCurrentlyActive(): Boolean = isActive
@@ -153,28 +189,49 @@ class McCursorController(
 
     fun handlePhysicalMouseEvent(event: MotionEvent): Boolean {
         if (!isActive || isDestroyed) return false
-        return touchSurfaceView?.handlePhysicalMouseMotion(event) ?: false
+        return try {
+            touchSurfaceView?.handlePhysicalMouseMotion(event) ?: false
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed handling physical mouse event in MC", t)
+            false
+        }
     }
 
     fun reset() {
-        mainHandler.removeCallbacks(passThroughWatchdogRunnable)
-        touchSurfaceView?.resetGestureState()
-        engine.resetAsync()
-        if (isActive) {
-            setTouchSurfacePassThrough(false)
+        runOnMain {
+            mainHandler.removeCallbacks(passThroughWatchdogRunnable)
+            try {
+                touchSurfaceView?.resetGestureState()
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed resetting MC touch surface gesture state", t)
+            }
+            engine.resetAsync()
+            if (isActive) {
+                setTouchSurfacePassThroughOnMain(false)
+            }
         }
     }
 
     fun deactivate() {
         if (!isActive && cursorView == null && touchSurfaceView == null) return
         isActive = false
-        mainHandler.removeCallbacks(passThroughWatchdogRunnable)
-        touchSurfaceView?.resetGestureState()
-        engine.resetAndAwait(140L)
-        cursorView?.setActiveButtons(0)
-        cursorView?.visibility = View.GONE
-        touchSurfaceView?.visibility = View.GONE
-        detachViews()
+        runOnMain {
+            mainHandler.removeCallbacks(passThroughWatchdogRunnable)
+            try {
+                touchSurfaceView?.resetGestureState()
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed resetting MC touch surface on deactivate", t)
+            }
+            engine.resetAndAwait(140L)
+            try {
+                cursorView?.setActiveButtons(0)
+                cursorView?.visibility = View.GONE
+                touchSurfaceView?.visibility = View.GONE
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed hiding MC cursor views on deactivate", t)
+            }
+            detachViewsOnMain()
+        }
     }
 
     fun destroy() {
@@ -182,23 +239,80 @@ class McCursorController(
         isDestroyed = true
         isActive = false
         mainHandler.removeCallbacks(passThroughWatchdogRunnable)
-        touchSurfaceView?.resetGestureState()
-        detachViews()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            try {
+                touchSurfaceView?.resetGestureState()
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed resetting MC touch surface on destroy", t)
+            }
+            detachViewsOnMain()
+        } else {
+            mainHandler.post {
+                try {
+                    touchSurfaceView?.resetGestureState()
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Failed resetting MC touch surface on destroy", t)
+                }
+                detachViewsOnMain()
+            }
+        }
         engine.destroy()
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post { block() }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveScreenBoundsPx(fallbackW: Int, fallbackH: Int): Pair<Int, Int> {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = windowManager.maximumWindowMetrics.bounds
+                val w = bounds.width()
+                val h = bounds.height()
+                if (w > 0 && h > 0) {
+                    return w to h
+                }
+            } else {
+                val realSize = Point()
+                windowManager.defaultDisplay?.getRealSize(realSize)
+                if (realSize.x > 0 && realSize.y > 0) {
+                    return realSize.x to realSize.y
+                }
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed querying WindowManager display bounds; using fallback", t)
+        }
+        val dm = context.resources.displayMetrics
+        val w = if (fallbackW > 0) fallbackW else dm.widthPixels.coerceAtLeast(1)
+        val h = if (fallbackH > 0) fallbackH else dm.heightPixels.coerceAtLeast(1)
+        return w.coerceAtLeast(1) to h.coerceAtLeast(1)
     }
 
     private fun handleMoveDelta(dx: Float, dy: Float) {
         if (!isActive || isDestroyed) return
         val maxX = (screenWidthPx - 1).coerceAtLeast(0).toFloat()
         val maxY = (screenHeightPx - 1).coerceAtLeast(0).toFloat()
+        val safeDx = if (dx.isFinite()) dx else 0f
+        val safeDy = if (dy.isFinite()) dy else 0f
         val prevX = engine.cursorX
         val prevY = engine.cursorY
-        val nextX = (prevX + dx).coerceIn(0f, maxX)
-        val nextY = (prevY + dy).coerceIn(0f, maxY)
+        val nextX = (prevX + safeDx).coerceIn(0f, maxX)
+        val nextY = (prevY + safeDy).coerceIn(0f, maxY)
         val actualDx = nextX - prevX
         val actualDy = nextY - prevY
         engine.syncCursorPosition(nextX, nextY)
-        cursorView?.reposition(nextX, nextY)
+        runOnMain {
+            try {
+                cursorView?.reposition(nextX, nextY)
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed repositioning MC cursor view", t)
+            }
+        }
         engine.queueMove(nextX, nextY, actualDx, actualDy)
     }
 
@@ -215,36 +329,47 @@ class McCursorController(
         mainHandler.removeCallbacks(passThroughWatchdogRunnable)
         if (!isActive || isDestroyed) return 0L
         return if (active) {
-            val changed = setTouchSurfacePassThrough(true)
+            val changed = setTouchSurfacePassThroughOnMain(true)
             // Safety watchdog so touch surface never remains stuck in pass-through if a release drops.
             mainHandler.postDelayed(passThroughWatchdogRunnable, PASS_THROUGH_WATCHDOG_MS)
             if (changed) PASS_THROUGH_SETTLE_MS else 0L
         } else {
             if (!engine.hasActiveButtons()) {
-                setTouchSurfacePassThrough(false)
+                setTouchSurfacePassThroughOnMain(false)
             }
             0L
         }
     }
 
-    private fun setTouchSurfacePassThrough(passThrough: Boolean): Boolean {
+    private fun setTouchSurfacePassThroughOnMain(passThrough: Boolean): Boolean {
         val view = touchSurfaceView ?: return false
         if (touchSurfacePassThrough == passThrough) return false
-        touchSurfacePassThrough = passThrough
         val params = view.layoutParams as? WindowManager.LayoutParams ?: return false
         params.flags = if (passThrough) {
             params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         } else {
             params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
         }
-        return runCatching {
+        if (!view.isAttachedToWindow) {
+            touchSurfacePassThrough = passThrough
+            return false
+        }
+        return try {
             windowManager.updateViewLayout(view, params)
+            touchSurfacePassThrough = passThrough
             true
-        }.getOrDefault(false)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed updating MC touch surface pass-through=$passThrough", t)
+            false
+        }
     }
 
-    private fun ensureTouchSurfaceAttached() {
-        if (touchSurfaceView != null) return
+    private fun ensureTouchSurfaceAttachedOnMain(): Boolean {
+        val existing = touchSurfaceView
+        if (existing != null && existing.isAttachedToWindow) return false
+        if (existing != null) {
+            touchSurfaceView = null
+        }
         val surface = McTouchInputSurfaceView(
             context = context,
             onMoveDelta = { dx, dy -> handleMoveDelta(dx, dy) },
@@ -254,39 +379,57 @@ class McCursorController(
         )
         val params = McTouchInputSurfaceView.buildWindowParams(passThrough = false)
         touchSurfacePassThrough = false
-        runCatching {
+        return try {
             windowManager.addView(surface, params)
             touchSurfaceView = surface
+            true
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed attaching MC touch input surface", t)
+            false
         }
     }
 
-    private fun ensureCursorViewAttached() {
-        if (cursorView != null) return
-        val cursor = McCursorOverlayView(context).apply {
-            applySizeDp(cursorSizeDp)
+    private fun ensureCursorViewAttachedOnMain() {
+        val existing = cursorView
+        if (existing != null && existing.isAttachedToWindow) return
+        if (existing != null) {
+            cursorView = null
         }
-        val params = McCursorOverlayView.buildWindowParams(cursor.currentBoxSizePx())
-        runCatching {
+        try {
+            val cursor = McCursorOverlayView(context).apply {
+                applySizeDp(cursorSizeDp)
+            }
+            val params = McCursorOverlayView.buildWindowParams(cursor.currentBoxSizePx())
             windowManager.addView(cursor, params)
             cursorView = cursor
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed attaching MC cursor overlay view", t)
         }
     }
 
-    private fun ensureCursorViewOnTop() {
+    private fun ensureCursorViewOnTopOnMain() {
         val cursor = cursorView ?: return
         val params = cursor.layoutParams as? WindowManager.LayoutParams ?: return
-        runCatching {
-            windowManager.removeView(cursor)
+        try {
+            if (cursor.isAttachedToWindow) {
+                windowManager.removeView(cursor)
+            }
             windowManager.addView(cursor, params)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed raising MC cursor overlay to top", t)
         }
     }
 
-    private fun applySettingsToViews() {
+    private fun applySettingsToViewsOnMain() {
         cursorView?.let { cursor ->
-            cursor.applySizeDp(cursorSizeDp)
-            val params = cursor.layoutParams as? WindowManager.LayoutParams
-            if (params != null && cursor.isAttachedToWindow) {
-                runCatching { windowManager.updateViewLayout(cursor, params) }
+            try {
+                cursor.applySizeDp(cursorSizeDp)
+                val params = cursor.layoutParams as? WindowManager.LayoutParams
+                if (params != null && cursor.isAttachedToWindow) {
+                    windowManager.updateViewLayout(cursor, params)
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed updating MC cursor overlay size/layout", t)
             }
         }
         touchSurfaceView?.apply {
@@ -297,19 +440,32 @@ class McCursorController(
         }
     }
 
-    private fun detachViews() {
+    private fun detachViewsOnMain() {
         cursorView?.let { view ->
-            runCatching { windowManager.removeView(view) }
+            if (view.isAttachedToWindow) {
+                try {
+                    windowManager.removeView(view)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Failed removing MC cursor overlay view", t)
+                }
+            }
         }
         cursorView = null
         touchSurfaceView?.let { view ->
-            runCatching { windowManager.removeView(view) }
+            if (view.isAttachedToWindow) {
+                try {
+                    windowManager.removeView(view)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Failed removing MC touch input surface", t)
+                }
+            }
         }
         touchSurfaceView = null
         touchSurfacePassThrough = false
     }
 
     companion object {
+        private const val TAG = "NexusMC_Controller"
         private const val PASS_THROUGH_SETTLE_MS = 18L
         private const val PASS_THROUGH_WATCHDOG_MS = 1400L
     }

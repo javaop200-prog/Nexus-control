@@ -826,11 +826,7 @@ private fun CameraLookModeSettingsCard(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (mode == CameraLookMode.NATIVE_MOUSE) {
-                                "Default · Classic"
-                            } else {
-                                "Anti-Fluctuation"
-                            },
+                            text = "Default · Classic",
                             fontSize = 11.sp,
                             color = if (isSelected && !c.isMonochrome) c.secondaryAccent else c.textSecondary,
                             maxLines = 1,

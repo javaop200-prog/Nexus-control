@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.IBinder
 import android.os.SystemClock
+import android.util.Log
 import android.view.Display
 import android.view.InputDevice
 import android.view.InputEvent
@@ -90,27 +91,6 @@ class ShizukuInputUserService(
     private var cameraTouchX: Float = 900f
     private var cameraTouchY: Float = 360f
 
-    // Isolated M-B PC-Mode Right-Click Camera Orbit Drag state (SOURCE_MOUSE + TOOL_TYPE_MOUSE, pointerId = 2)
-    private val mbCameraMouseLock = Any()
-    @Volatile
-    var isMbMouseCameraDragActive: Boolean = false
-        private set
-    private var mbCameraMouseDownTime: Long = 0L
-    private var lastMbCameraMouseEventTime: Long = 0L
-    private var mbCameraMouseX: Float = 960f
-    private var mbCameraMouseY: Float = 360f
-    private val mbCameraPointerProps = arrayOf(
-        MotionEvent.PointerProperties().apply {
-            id = MB_CAMERA_MOUSE_POINTER_ID
-            toolType = MotionEvent.TOOL_TYPE_MOUSE
-        }
-    )
-    private val mbCameraPointerCoords = arrayOf(
-        MotionEvent.PointerCoords().apply {
-            size = 0f
-        }
-    )
-
     // Isolated M-C Authentic Virtual Mouse state (SOURCE_MOUSE + TOOL_TYPE_MOUSE, pointerId = 3)
     private val mcMouseLock = Any()
     private val mcStateMachine = McMouseStateMachine()
@@ -163,9 +143,15 @@ class ShizukuInputUserService(
     init {
         exemptHiddenApis()
         setDisplayIdMethod = runCatching {
+            MotionEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType).apply {
+                isAccessible = true
+            }
+        }.recoverCatching {
             InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType).apply {
                 isAccessible = true
             }
+        }.onFailure { t ->
+            Log.e(TAG, "Failed to resolve setDisplayId method", t)
         }.getOrNull()
         setActionButtonMethod = runCatching {
             MotionEvent::class.java.getMethod("setActionButton", Int::class.javaPrimitiveType).apply {
@@ -294,289 +280,6 @@ class ShizukuInputUserService(
                     streamDownTime = 0L
                     ok
                 }
-            }
-        }
-    }
-
-    override fun setMbMouseCameraDragActive(active: Boolean, anchorX: Float, anchorY: Float): Boolean {
-        val now = SystemClock.uptimeMillis()
-        return synchronized(mbCameraMouseLock) {
-            val safeAnchorX = if (anchorX.isFinite()) anchorX else mbCameraMouseX
-            val safeAnchorY = if (anchorY.isFinite()) anchorY else mbCameraMouseY
-            if (active) {
-                if (isMbMouseCameraDragActive) {
-                    return@synchronized true
-                }
-                val dt = maxOf(now, lastMbCameraMouseEventTime)
-                lastMbCameraMouseEventTime = dt
-                mbCameraMouseX = safeAnchorX
-                mbCameraMouseY = safeAnchorY
-                mbCameraMouseDownTime = dt
-                isMbMouseCameraDragActive = true
-                val downOk = dispatchMbCameraMouseLocked(
-                    action = MotionEvent.ACTION_DOWN,
-                    buttonState = MotionEvent.BUTTON_SECONDARY,
-                    actionButton = 0,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = mbCameraMouseDownTime,
-                    eventTime = dt,
-                    pressure = 1f
-                )
-                val pressOk = if (downOk) {
-                    dispatchMbCameraMouseLocked(
-                        action = MotionEvent.ACTION_BUTTON_PRESS,
-                        buttonState = MotionEvent.BUTTON_SECONDARY,
-                        actionButton = MotionEvent.BUTTON_SECONDARY,
-                        x = mbCameraMouseX,
-                        y = mbCameraMouseY,
-                        downTime = mbCameraMouseDownTime,
-                        eventTime = dt,
-                        pressure = 1f
-                    )
-                } else {
-                    false
-                }
-                if (!downOk || !pressOk) {
-                    if (downOk) {
-                        dispatchMbCameraMouseLocked(
-                            action = MotionEvent.ACTION_UP,
-                            buttonState = 0,
-                            actionButton = 0,
-                            x = mbCameraMouseX,
-                            y = mbCameraMouseY,
-                            downTime = mbCameraMouseDownTime,
-                            eventTime = maxOf(dt + 1L, SystemClock.uptimeMillis()),
-                            pressure = 0f
-                        )
-                    }
-                    isMbMouseCameraDragActive = false
-                    mbCameraMouseDownTime = 0L
-                    false
-                } else {
-                    true
-                }
-            } else {
-                if (!isMbMouseCameraDragActive) {
-                    return@synchronized true
-                }
-                val dt = if (mbCameraMouseDownTime > 0L) mbCameraMouseDownTime else now
-                val upTime = maxOf(now, dt + 1L, lastMbCameraMouseEventTime)
-                lastMbCameraMouseEventTime = upTime
-                val relOk = dispatchMbCameraMouseLocked(
-                    action = MotionEvent.ACTION_BUTTON_RELEASE,
-                    buttonState = 0,
-                    actionButton = MotionEvent.BUTTON_SECONDARY,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = dt,
-                    eventTime = upTime,
-                    pressure = 0f
-                )
-                val upOk = dispatchMbCameraMouseLocked(
-                    action = MotionEvent.ACTION_UP,
-                    buttonState = 0,
-                    actionButton = 0,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = dt,
-                    eventTime = upTime,
-                    pressure = 0f
-                )
-                isMbMouseCameraDragActive = false
-                mbCameraMouseDownTime = 0L
-                relOk || upOk
-            }
-        }
-    }
-
-    override fun injectMbMouseCameraDragDelta(
-        dx: Float,
-        dy: Float,
-        anchorX: Float,
-        anchorY: Float,
-        minX: Float,
-        maxX: Float,
-        minY: Float,
-        maxY: Float
-    ): Boolean {
-        if (!dx.isFinite() || !dy.isFinite()) return false
-        if (dx == 0f && dy == 0f) return true
-        val now = SystemClock.uptimeMillis()
-        return synchronized(mbCameraMouseLock) {
-            val safeMinX = minOf(minX, maxX)
-            val safeMaxX = maxOf(minX, maxX)
-            val safeMinY = minOf(minY, maxY)
-            val safeMaxY = maxOf(minY, maxY)
-            val safeAnchorX = anchorX.coerceIn(safeMinX, safeMaxX)
-            val safeAnchorY = anchorY.coerceIn(safeMinY, safeMaxY)
-
-            if (!isMbMouseCameraDragActive) {
-                val dt = maxOf(now, lastMbCameraMouseEventTime)
-                lastMbCameraMouseEventTime = dt
-                mbCameraMouseX = safeAnchorX
-                mbCameraMouseY = safeAnchorY
-                mbCameraMouseDownTime = dt
-                isMbMouseCameraDragActive = true
-                val downOk = dispatchMbCameraMouseLocked(
-                    action = MotionEvent.ACTION_DOWN,
-                    buttonState = MotionEvent.BUTTON_SECONDARY,
-                    actionButton = 0,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = mbCameraMouseDownTime,
-                    eventTime = dt,
-                    pressure = 1f
-                )
-                val pressOk = if (downOk) {
-                    dispatchMbCameraMouseLocked(
-                        action = MotionEvent.ACTION_BUTTON_PRESS,
-                        buttonState = MotionEvent.BUTTON_SECONDARY,
-                        actionButton = MotionEvent.BUTTON_SECONDARY,
-                        x = mbCameraMouseX,
-                        y = mbCameraMouseY,
-                        downTime = mbCameraMouseDownTime,
-                        eventTime = dt,
-                        pressure = 1f
-                    )
-                } else {
-                    false
-                }
-                if (!downOk || !pressOk) {
-                    if (downOk) {
-                        dispatchMbCameraMouseLocked(
-                            action = MotionEvent.ACTION_UP,
-                            buttonState = 0,
-                            actionButton = 0,
-                            x = mbCameraMouseX,
-                            y = mbCameraMouseY,
-                            downTime = mbCameraMouseDownTime,
-                            eventTime = maxOf(dt + 1L, SystemClock.uptimeMillis()),
-                            pressure = 0f
-                        )
-                    }
-                    isMbMouseCameraDragActive = false
-                    mbCameraMouseDownTime = 0L
-                    return@synchronized false
-                }
-            }
-
-            val candidateX = mbCameraMouseX + dx
-            val candidateY = mbCameraMouseY + dy
-            val atAnchor = kotlin.math.abs(mbCameraMouseX - safeAnchorX) < 0.5f &&
-                kotlin.math.abs(mbCameraMouseY - safeAnchorY) < 0.5f
-            val hitBoundary = !atAnchor && (
-                candidateX < safeMinX || candidateX > safeMaxX ||
-                    candidateY < safeMinY || candidateY > safeMaxY
-                )
-
-            if (hitBoundary) {
-                val prevDt = if (mbCameraMouseDownTime > 0L) mbCameraMouseDownTime else now
-                val upTime = maxOf(now, prevDt + 1L, lastMbCameraMouseEventTime)
-                dispatchMbCameraMouseLocked(
-                    action = MotionEvent.ACTION_BUTTON_RELEASE,
-                    buttonState = 0,
-                    actionButton = MotionEvent.BUTTON_SECONDARY,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = prevDt,
-                    eventTime = upTime,
-                    pressure = 0f
-                )
-                dispatchMbCameraMouseLocked(
-                    action = MotionEvent.ACTION_UP,
-                    buttonState = 0,
-                    actionButton = 0,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = prevDt,
-                    eventTime = upTime,
-                    pressure = 0f
-                )
-
-                SystemClock.sleep(MB_EDGE_RECENTER_PAUSE_MS)
-
-                val reDownTime = maxOf(SystemClock.uptimeMillis(), upTime + MB_EDGE_RECENTER_PAUSE_MS)
-                mbCameraMouseDownTime = reDownTime
-                mbCameraMouseX = safeAnchorX
-                mbCameraMouseY = safeAnchorY
-                val reDownOk = dispatchMbCameraMouseLocked(
-                    action = MotionEvent.ACTION_DOWN,
-                    buttonState = MotionEvent.BUTTON_SECONDARY,
-                    actionButton = 0,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = reDownTime,
-                    eventTime = reDownTime,
-                    pressure = 1f
-                )
-                val rePressOk = if (reDownOk) {
-                    dispatchMbCameraMouseLocked(
-                        action = MotionEvent.ACTION_BUTTON_PRESS,
-                        buttonState = MotionEvent.BUTTON_SECONDARY,
-                        actionButton = MotionEvent.BUTTON_SECONDARY,
-                        x = mbCameraMouseX,
-                        y = mbCameraMouseY,
-                        downTime = reDownTime,
-                        eventTime = reDownTime,
-                        pressure = 1f
-                    )
-                } else {
-                    false
-                }
-                if (!reDownOk || !rePressOk) {
-                    if (reDownOk) {
-                        dispatchMbCameraMouseLocked(
-                            action = MotionEvent.ACTION_UP,
-                            buttonState = 0,
-                            actionButton = 0,
-                            x = mbCameraMouseX,
-                            y = mbCameraMouseY,
-                            downTime = reDownTime,
-                            eventTime = maxOf(reDownTime + 1L, SystemClock.uptimeMillis()),
-                            pressure = 0f
-                        )
-                    }
-                    lastMbCameraMouseEventTime = reDownTime
-                    isMbMouseCameraDragActive = false
-                    mbCameraMouseDownTime = 0L
-                    return@synchronized false
-                }
-
-                val moveTime = maxOf(SystemClock.uptimeMillis(), reDownTime + 1L)
-                lastMbCameraMouseEventTime = moveTime
-                mbCameraMouseX = (safeAnchorX + dx).coerceIn(safeMinX, safeMaxX)
-                mbCameraMouseY = (safeAnchorY + dy).coerceIn(safeMinY, safeMaxY)
-                dispatchMbCameraMouseLocked(
-                    action = MotionEvent.ACTION_MOVE,
-                    buttonState = MotionEvent.BUTTON_SECONDARY,
-                    actionButton = 0,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = reDownTime,
-                    eventTime = moveTime,
-                    relX = dx,
-                    relY = dy,
-                    pressure = 1f
-                )
-            } else {
-                mbCameraMouseX = candidateX.coerceIn(safeMinX, safeMaxX)
-                mbCameraMouseY = candidateY.coerceIn(safeMinY, safeMaxY)
-                val dt = if (mbCameraMouseDownTime > 0L) mbCameraMouseDownTime else now
-                val evTime = maxOf(now, dt + 1L, lastMbCameraMouseEventTime)
-                lastMbCameraMouseEventTime = evTime
-                dispatchMbCameraMouseLocked(
-                    action = MotionEvent.ACTION_MOVE,
-                    buttonState = MotionEvent.BUTTON_SECONDARY,
-                    actionButton = 0,
-                    x = mbCameraMouseX,
-                    y = mbCameraMouseY,
-                    downTime = dt,
-                    eventTime = evTime,
-                    relX = dx,
-                    relY = dy,
-                    pressure = 1f
-                )
             }
         }
     }
@@ -1167,45 +870,6 @@ class ShizukuInputUserService(
         }
     }
 
-    override fun injectMbTouchDown(pointerId: Int, x: Float, y: Float): Boolean {
-        val safeSlot = if (pointerId in KeyEventMetadata.MB_PRIMARY_POINTER_ID..KeyEventMetadata.MB_POOL_MAX_POINTER_ID) {
-            pointerId
-        } else {
-            KeyEventMetadata.MB_PRIMARY_POINTER_ID
-        }
-        return virtualTouchDispatcher.down(safeSlot, x, y, SystemClock.uptimeMillis()) {
-            injectEventWithRetry(it)
-        }
-    }
-
-    override fun injectMbTouchMove(pointerId: Int, x: Float, y: Float): Boolean {
-        val safeSlot = if (pointerId in KeyEventMetadata.MB_PRIMARY_POINTER_ID..KeyEventMetadata.MB_POOL_MAX_POINTER_ID) {
-            pointerId
-        } else {
-            KeyEventMetadata.MB_PRIMARY_POINTER_ID
-        }
-        return virtualTouchDispatcher.move(safeSlot, x, y, SystemClock.uptimeMillis()) {
-            injectEventWithRetry(it)
-        }
-    }
-
-    override fun injectMbTouchUp(pointerId: Int, x: Float, y: Float): Boolean {
-        val safeSlot = if (pointerId in KeyEventMetadata.MB_PRIMARY_POINTER_ID..KeyEventMetadata.MB_POOL_MAX_POINTER_ID) {
-            pointerId
-        } else {
-            KeyEventMetadata.MB_PRIMARY_POINTER_ID
-        }
-        return virtualTouchDispatcher.up(safeSlot, x, y, SystemClock.uptimeMillis()) {
-            injectEventWithRetry(it)
-        }
-    }
-
-    override fun releaseMbPointers(): Boolean {
-        return virtualTouchDispatcher.releaseMbPointers(SystemClock.uptimeMillis()) {
-            injectEventWithRetry(it)
-        }
-    }
-
     override fun setVirtualKeyboardEnabled(enabled: Boolean): Boolean {
         if (!enabled) {
             keyEventFactory.clear()
@@ -1298,38 +962,6 @@ class ShizukuInputUserService(
             cameraPointerActive = false
             streamDownTime = 0L
         }
-        synchronized(mbCameraMouseLock) {
-            if (isMbMouseCameraDragActive) {
-                val dt = if (mbCameraMouseDownTime > 0L) mbCameraMouseDownTime else now
-                val upTime = maxOf(now, dt + 1L, lastMbCameraMouseEventTime)
-                runCatching {
-                    dispatchMbCameraMouseLocked(
-                        action = MotionEvent.ACTION_BUTTON_RELEASE,
-                        buttonState = 0,
-                        actionButton = MotionEvent.BUTTON_SECONDARY,
-                        x = mbCameraMouseX,
-                        y = mbCameraMouseY,
-                        downTime = dt,
-                        eventTime = upTime,
-                        pressure = 0f
-                    )
-                }
-                runCatching {
-                    dispatchMbCameraMouseLocked(
-                        action = MotionEvent.ACTION_UP,
-                        buttonState = 0,
-                        actionButton = 0,
-                        x = mbCameraMouseX,
-                        y = mbCameraMouseY,
-                        downTime = dt,
-                        eventTime = upTime,
-                        pressure = 0f
-                    )
-                }
-            }
-            isMbMouseCameraDragActive = false
-            mbCameraMouseDownTime = 0L
-        }
         synchronized(cameraTouchLock) {
             isCameraTouchActive = false
             cameraTouchDownTime = 0L
@@ -1393,44 +1025,59 @@ class ShizukuInputUserService(
     }
 
     private fun dispatchMcSpecLocked(spec: McMouseEventSpec): Boolean {
-        val prop = mcPointerProps[0]
-        prop.id = spec.pointerId
-        prop.toolType = spec.toolType
-
-        val coords = mcPointerCoords[0]
-        coords.clear()
-        coords.x = spec.x
-        coords.y = spec.y
-        coords.pressure = spec.pressure
-        coords.size = 0f
-        if (spec.relX != 0f) coords.setAxisValue(MotionEvent.AXIS_RELATIVE_X, spec.relX)
-        if (spec.relY != 0f) coords.setAxisValue(MotionEvent.AXIS_RELATIVE_Y, spec.relY)
-        if (spec.vScroll != 0f) coords.setAxisValue(MotionEvent.AXIS_VSCROLL, spec.vScroll)
-
-        val event = MotionEvent.obtain(
-            spec.downTime,
-            spec.eventTime,
-            spec.action,
-            1,
-            mcPointerProps,
-            mcPointerCoords,
-            0,
-            spec.buttonState,
-            1f,
-            1f,
-            McCursorProtocol.MC_DEVICE_ID,
-            0,
-            spec.source,
-            0
-        )
-        applyDefaultDisplayId(event)
-        if (spec.actionButton != 0) {
-            runCatching { setActionButtonMethod?.invoke(event, spec.actionButton) }
-        }
+        var event: MotionEvent? = null
         return try {
+            val prop = mcPointerProps[0]
+            prop.id = spec.pointerId
+            prop.toolType = spec.toolType
+
+            val coords = mcPointerCoords[0]
+            coords.clear()
+            coords.x = if (spec.x.isFinite()) spec.x else 0f
+            coords.y = if (spec.y.isFinite()) spec.y else 0f
+            coords.pressure = if (spec.pressure > 0f) 1.0f else 0.0f
+            coords.size = 1.0f
+            if (spec.relX != 0f && spec.relX.isFinite()) {
+                coords.setAxisValue(MotionEvent.AXIS_RELATIVE_X, spec.relX)
+            }
+            if (spec.relY != 0f && spec.relY.isFinite()) {
+                coords.setAxisValue(MotionEvent.AXIS_RELATIVE_Y, spec.relY)
+            }
+            if (spec.vScroll != 0f && spec.vScroll.isFinite()) {
+                coords.setAxisValue(MotionEvent.AXIS_VSCROLL, spec.vScroll)
+            }
+
+            event = MotionEvent.obtain(
+                spec.downTime,
+                spec.eventTime,
+                spec.action,
+                1,
+                mcPointerProps,
+                mcPointerCoords,
+                0,
+                spec.buttonState,
+                1f,
+                1f,
+                McCursorProtocol.MC_DEVICE_ID,
+                0,
+                spec.source,
+                0
+            )
+            applyDefaultDisplayId(event)
+            if (spec.actionButton != 0) {
+                runCatching { setActionButtonMethod?.invoke(event, spec.actionButton) }
+                    .onFailure { t -> Log.e(TAG, "setActionButton failed for ${spec.actionButton}", t) }
+            }
             injectEventWithRetry(event)
+        } catch (t: Throwable) {
+            Log.e(TAG, "MC MotionEvent dispatch failed (action=${spec.action})", t)
+            false
         } finally {
-            event.recycle()
+            try {
+                event?.recycle()
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed to recycle MC MotionEvent", t)
+            }
         }
     }
 
@@ -1630,58 +1277,6 @@ class ShizukuInputUserService(
         }
     }
 
-    private fun dispatchMbCameraMouseLocked(
-        action: Int,
-        buttonState: Int,
-        actionButton: Int,
-        x: Float,
-        y: Float,
-        downTime: Long,
-        eventTime: Long,
-        relX: Float = 0f,
-        relY: Float = 0f,
-        pressure: Float = if (buttonState != 0) 1f else 0f
-    ): Boolean {
-        val prop = mbCameraPointerProps[0]
-        prop.id = MB_CAMERA_MOUSE_POINTER_ID
-        prop.toolType = MotionEvent.TOOL_TYPE_MOUSE
-
-        val coords = mbCameraPointerCoords[0]
-        coords.clear()
-        coords.x = x
-        coords.y = y
-        coords.pressure = pressure
-        coords.size = 0f
-        if (relX != 0f) coords.setAxisValue(MotionEvent.AXIS_RELATIVE_X, relX)
-        if (relY != 0f) coords.setAxisValue(MotionEvent.AXIS_RELATIVE_Y, relY)
-
-        val event = MotionEvent.obtain(
-            downTime,
-            eventTime,
-            action,
-            1,
-            mbCameraPointerProps,
-            mbCameraPointerCoords,
-            0,
-            buttonState,
-            1f,
-            1f,
-            MOUSE_DEVICE_ID,
-            0,
-            InputDevice.SOURCE_MOUSE,
-            0
-        )
-        applyDefaultDisplayId(event)
-        if (actionButton != 0) {
-            runCatching { setActionButtonMethod?.invoke(event, actionButton) }
-        }
-        return try {
-            injectEventWithRetry(event)
-        } finally {
-            event.recycle()
-        }
-    }
-
     private fun dispatchCameraTouchLocked(
         action: Int,
         x: Float,
@@ -1765,26 +1360,7 @@ class ShizukuInputUserService(
     private fun resolveInjector(): InjectorHandle? {
         val errors = mutableListOf<String>()
 
-        // Strategy 1 (Android 14–16 primary): InputManagerGlobal.getInstance()
-        runCatching {
-            val imgClass = Class.forName("android.hardware.input.InputManagerGlobal")
-            val getInstance = imgClass.getDeclaredMethod("getInstance").apply { isAccessible = true }
-            val instance = getInstance.invoke(null)
-            if (instance != null) {
-                // 1a. Direct injectInputEvent(InputEvent, int) on InputManagerGlobal
-                findInjectMethod(instance, "InputManagerGlobal")?.let { return it }
-
-                // 1b. Internal IInputManager proxy field (e.g. mIm) inside InputManagerGlobal
-                val imProxy = extractIInputManagerProxy(instance)
-                if (imProxy != null) {
-                    findInjectMethod(imProxy, "InputManagerGlobal.IInputManager")?.let { return it }
-                }
-            }
-        }.onFailure { e ->
-            errors += "IMG: ${(e.cause ?: e).javaClass.simpleName}"
-        }
-
-        // Strategy 2 (Universal Android 10–16): ServiceManager.getService("input") -> IInputManager
+        // Strategy 1 (Universal Android 10–16): ServiceManager.getService("input") -> IInputManager.Stub.asInterface
         runCatching {
             val smClass = Class.forName("android.os.ServiceManager")
             val getService = smClass.getDeclaredMethod("getService", String::class.java).apply {
@@ -1803,6 +1379,24 @@ class ShizukuInputUserService(
             }
         }.onFailure { e ->
             errors += "SM: ${(e.cause ?: e).javaClass.simpleName}"
+            Log.e(TAG, "ServiceManager(input) lookup failed", e)
+        }
+
+        // Strategy 2 (Android 14–16 fallback): InputManagerGlobal.getInstance()
+        runCatching {
+            val imgClass = Class.forName("android.hardware.input.InputManagerGlobal")
+            val getInstance = imgClass.getDeclaredMethod("getInstance").apply { isAccessible = true }
+            val instance = getInstance.invoke(null)
+            if (instance != null) {
+                findInjectMethod(instance, "InputManagerGlobal")?.let { return it }
+                val imProxy = extractIInputManagerProxy(instance)
+                if (imProxy != null) {
+                    findInjectMethod(imProxy, "InputManagerGlobal.IInputManager")?.let { return it }
+                }
+            }
+        }.onFailure { e ->
+            errors += "IMG: ${(e.cause ?: e).javaClass.simpleName}"
+            Log.e(TAG, "InputManagerGlobal lookup failed", e)
         }
 
         // Strategy 3 (Android 7–13): InputManager.getInstance()
@@ -1902,6 +1496,7 @@ class ShizukuInputUserService(
     // Scan code & source resolution delegated to shared KeyEventMetadata for Tier 1 + Tier 2 parity.
 
     companion object {
+        private const val TAG = "ShizukuInputService"
         private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
         private const val INVALID_UID = -1
         private const val MOUSE_DEVICE_ID = 0
@@ -1909,11 +1504,9 @@ class ShizukuInputUserService(
         private const val CLICK_POINTER_ID = 1
         private const val CAMERA_POINTER_INDEX = 0
         private const val CLICK_POINTER_INDEX = 1
-        private const val MB_CAMERA_MOUSE_POINTER_ID = KeyEventMetadata.MB_CAMERA_MOUSE_POINTER_ID
         private const val CAMERA_TOUCH_POINTER_ID = KeyEventMetadata.CAMERA_TOUCH_POINTER_ID
         private const val VIRTUAL_TOUCH_POINTER_ID = KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID
         private const val EDGE_RECENTER_PAUSE_MS = 10L
-        private const val MB_EDGE_RECENTER_PAUSE_MS = 8L
         private val MOUSE_BUTTON_MASKS = intArrayOf(
             MotionEvent.BUTTON_PRIMARY,
             MotionEvent.BUTTON_SECONDARY,

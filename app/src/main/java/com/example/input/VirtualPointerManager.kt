@@ -9,16 +9,12 @@ import android.view.MotionEvent
 import java.lang.reflect.Method
 
 /**
- * Pure, JVM-testable slot state & multi-pointer MotionEvent planner for virtual touchscreen injection
- * (`MODE_B_TOUCH_DRAG` and isolated virtual touch controls).
+ * Pure, JVM-testable slot state & multi-pointer MotionEvent planner for virtual touchscreen injection.
  *
  * Key invariants:
  *  - Strictly reserves pointer IDs `0` and `1` for Mode A (`NATIVE_MOUSE`) and NEVER allocates
  *    or dispatches them through the virtual touchscreen table.
- *  - Tracks all active virtual touchscreen pointers in deterministic ascending `pointerId` order so
- *    concurrent MB clicks/drags (`10`, `11`, `12..15`) and camera-drag / legacy touch (`9`, `8`)
- *    compose into valid multi-pointer `MotionEvent` sequences (`ACTION_DOWN` -> `ACTION_POINTER_DOWN`
- *    -> `ACTION_MOVE` -> `ACTION_POINTER_UP` -> `ACTION_UP`) without cancelling each other.
+ *  - Reserves pointer ID `3` for Mode C (`MC_MOUSE_POINTER_ID`).
  *  - Guarantees strictly monotonic `uptimeMillis()` timestamps (`eventTime >= lastEventTime` and
  *    `eventTime >= downTime`, with `ACTION_UP` guaranteed `>= downTime + 1` when lifting).
  */
@@ -61,19 +57,9 @@ class VirtualPointerTable {
     fun isSlotForbidden(pointerId: Int): Boolean {
         return pointerId == RESERVED_MA_CAMERA_ID ||
             pointerId == RESERVED_MA_CLICK_ID ||
+            pointerId == RESERVED_MC_MOUSE_ID ||
             pointerId < 0 ||
             pointerId >= MAX_POINTERS
-    }
-
-    /**
-     * Dynamically allocates an unused isolated MB pointer ID in `[MB_POOL_MIN_ID..MB_POOL_MAX_ID]`
-     * (`12..15`), never returning reserved Mode A slots `0` or `1`.
-     */
-    fun allocateDynamicMbSlot(): Int? {
-        for (candidate in MB_POOL_MIN_ID..MB_POOL_MAX_ID) {
-            if (indexOfPointer(candidate) < 0) return candidate
-        }
-        return null
     }
 
     fun down(pointerId: Int, x: Float, y: Float, nowMs: Long): DispatchPlan? {
@@ -245,12 +231,9 @@ class VirtualPointerTable {
     companion object {
         const val RESERVED_MA_CAMERA_ID = 0
         const val RESERVED_MA_CLICK_ID = 1
+        const val RESERVED_MC_MOUSE_ID = KeyEventMetadata.MC_MOUSE_POINTER_ID
         const val VIRTUAL_TOUCH_POINTER_ID = KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID
         const val CAMERA_TOUCH_POINTER_ID = KeyEventMetadata.CAMERA_TOUCH_POINTER_ID
-        const val MB_PRIMARY_POINTER_ID = KeyEventMetadata.MB_PRIMARY_POINTER_ID
-        const val MB_SECONDARY_POINTER_ID = KeyEventMetadata.MB_SECONDARY_POINTER_ID
-        const val MB_POOL_MIN_ID = KeyEventMetadata.MB_POOL_MIN_POINTER_ID
-        const val MB_POOL_MAX_ID = KeyEventMetadata.MB_POOL_MAX_POINTER_ID
         const val MAX_POINTERS = 16
     }
 }
@@ -323,24 +306,6 @@ class VirtualTouchMotionDispatcher(
     ): Boolean = synchronized(lock) {
         val plan = table.up(pointerId, x, y, nowMs) ?: return@synchronized true
         emitPlanLocked(plan, inject)
-    }
-
-    fun releaseMbPointers(
-        nowMs: Long = SystemClock.uptimeMillis(),
-        inject: (MotionEvent) -> Boolean
-    ): Boolean = synchronized(lock) {
-        val plans = table.flushRange(
-            minPointerId = VirtualPointerTable.MB_PRIMARY_POINTER_ID,
-            maxPointerId = VirtualPointerTable.MB_POOL_MAX_ID,
-            nowMs = nowMs
-        )
-        var allOk = true
-        for (i in plans.indices) {
-            if (!emitPlanLocked(plans[i], inject)) {
-                allOk = false
-            }
-        }
-        allOk
     }
 
     fun releaseAllPointers(

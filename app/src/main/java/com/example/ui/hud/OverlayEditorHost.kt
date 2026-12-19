@@ -283,7 +283,7 @@ fun OverlayEditorHost(
             exitLabel = exitLabel
         )
 
-        // 3b. Pinned, Non-Draggable Mode Cycle Button (M-A -> M-B -> M-C) visible across all layouts
+        // 3b. Pinned, Non-Draggable Mode Cycle Button (M-A <-> M-C) visible across all layouts
         PinnedModeCycleButton(
             inputMode = settings.resolveOverlayInputMode(),
             isCursorEnabled = settings.virtualCursorEnabled,

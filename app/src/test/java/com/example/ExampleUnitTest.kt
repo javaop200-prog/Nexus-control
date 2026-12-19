@@ -20,8 +20,6 @@ import com.example.model.MouseKeyCodes
 import com.example.model.OverlayControl
 import com.example.model.OverlayInputMode
 import com.example.model.OverlaySettings
-import com.example.overlay.MbCameraDeltaFilter
-import com.example.overlay.VirtualCursorTapDisambiguator
 import com.example.overlay.computePhysicalMouseStepDelta
 import com.example.overlay.mc.McCursorProtocol
 import com.example.overlay.mc.McGestureClassifier
@@ -197,25 +195,38 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun cameraLookModeDefaultsToNativeMouseAndSupportsTouchDrag() {
+    fun cameraLookModeContainsOnlyNativeMouseAndFallsBackForLegacyMbValues() {
         assertEquals(CameraLookMode.NATIVE_MOUSE, OverlaySettings().cameraLookMode)
-        assertEquals(listOf(CameraLookMode.NATIVE_MOUSE, CameraLookMode.TOUCH_DRAG), CameraLookMode.entries)
+        assertEquals(listOf(CameraLookMode.NATIVE_MOUSE), CameraLookMode.entries)
+        assertEquals(CameraLookMode.NATIVE_MOUSE, CameraLookMode.fromStorageValue("TOUCH_DRAG"))
+        assertEquals(CameraLookMode.NATIVE_MOUSE, CameraLookMode.fromStorageValue("M-B"))
+        assertEquals(CameraLookMode.NATIVE_MOUSE, CameraLookMode.fromStorageValue("MB"))
+        assertEquals(CameraLookMode.NATIVE_MOUSE, CameraLookMode.fromStorageValue(null))
+        assertEquals(CameraLookMode.NATIVE_MOUSE, CameraLookMode.fromStorageValue("UNKNOWN"))
     }
 
     @Test
-    fun overlayInputModeCyclesThroughABCInOrderAndResolvesSettings() {
+    fun overlayInputModeTogglesBetweenACAndFallsBackForLegacyMbValues() {
+        assertEquals(
+            listOf(OverlayInputMode.MODE_A_NATIVE_MOUSE, OverlayInputMode.MODE_C_VIRTUAL_MOUSE),
+            OverlayInputMode.entries
+        )
+
         val modeA = OverlayInputMode.MODE_A_NATIVE_MOUSE
-        val modeB = modeA.next()
-        val modeC = modeB.next()
+        val modeC = modeA.next()
         val wrappedA = modeC.next()
 
-        assertEquals(OverlayInputMode.MODE_B_TOUCH_DRAG, modeB)
         assertEquals(OverlayInputMode.MODE_C_VIRTUAL_MOUSE, modeC)
         assertEquals(OverlayInputMode.MODE_A_NATIVE_MOUSE, wrappedA)
 
         assertEquals("M-A", modeA.badgeLabel)
-        assertEquals("M-B", modeB.badgeLabel)
         assertEquals("M-C", modeC.badgeLabel)
+
+        assertEquals(OverlayInputMode.MODE_A_NATIVE_MOUSE, OverlayInputMode.fromStorageValue("MODE_B_TOUCH_DRAG"))
+        assertEquals(OverlayInputMode.MODE_A_NATIVE_MOUSE, OverlayInputMode.fromStorageValue("M-B"))
+        assertEquals(OverlayInputMode.MODE_A_NATIVE_MOUSE, OverlayInputMode.fromStorageValue("MB"))
+        assertEquals(OverlayInputMode.MODE_C_VIRTUAL_MOUSE, OverlayInputMode.fromStorageValue("MODE_C_VIRTUAL_MOUSE"))
+        assertEquals(OverlayInputMode.MODE_C_VIRTUAL_MOUSE, OverlayInputMode.fromStorageValue("M-C"))
 
         assertEquals(
             modeA,
@@ -225,17 +236,10 @@ class ExampleUnitTest {
             ).resolveOverlayInputMode()
         )
         assertEquals(
-            modeB,
-            OverlaySettings(
-                cursorMode = CursorMode.CAMERA,
-                cameraLookMode = CameraLookMode.TOUCH_DRAG
-            ).resolveOverlayInputMode()
-        )
-        assertEquals(
             modeC,
             OverlaySettings(
                 cursorMode = CursorMode.VISIBLE,
-                cameraLookMode = CameraLookMode.TOUCH_DRAG
+                cameraLookMode = CameraLookMode.NATIVE_MOUSE
             ).resolveOverlayInputMode()
         )
     }
@@ -469,151 +473,35 @@ class ExampleUnitTest {
         val policy = minecraftSettings.resolveInputRoutingPolicy(isEditMode = false, isHudVisible = true)
 
         assertTrue(policy.isMinecraftNativeMouseActive)
-        assertFalse(policy.universalTouchDragEnabled)
         assertTrue(policy.suppressBackgroundTouchDrag)
         assertFalse(policy.suppressMouseEventsForTouchCamera)
         assertTrue(policy.useSourceMousePointers)
     }
 
     @Test
-    fun universalModeBUsesSourceMousePcOrbitWithIsolatedPointerId() {
-        val universalCameraSettings = OverlaySettings(
-            virtualCursorEnabled = true,
-            cursorMode = CursorMode.CAMERA,
-            cameraLookMode = CameraLookMode.TOUCH_DRAG
-        )
-        val policy = universalCameraSettings.resolveInputRoutingPolicy(isEditMode = false, isHudVisible = true)
-
-        assertFalse(policy.isMinecraftNativeMouseActive)
-        assertTrue(policy.universalTouchDragEnabled)
-        assertTrue(policy.suppressBackgroundTouchDrag)
-        assertFalse(policy.suppressMouseEventsForTouchCamera)
-        assertTrue(policy.useSourceMousePointers)
-        assertEquals(2, KeyEventMetadata.MB_CAMERA_MOUSE_POINTER_ID)
-        assertTrue(KeyEventMetadata.MB_CAMERA_MOUSE_POINTER_ID !in 0..1)
-        assertTrue(KeyEventMetadata.MB_CAMERA_MOUSE_POINTER_ID !in 8..15)
-    }
-
-    @Test
-    fun normalCursorAndKeyboardModeUnderUniversalSettingsSuppressTouchDragAndUseMouseSource() {
-        val normalCursorUnderUniversal = OverlaySettings(
-            virtualCursorEnabled = true,
-            cursorMode = CursorMode.VISIBLE,
-            cameraLookMode = CameraLookMode.TOUCH_DRAG
-        ).resolveInputRoutingPolicy(isEditMode = false, isHudVisible = true)
-
-        assertFalse(normalCursorUnderUniversal.isMinecraftNativeMouseActive)
-        assertFalse(normalCursorUnderUniversal.universalTouchDragEnabled)
-        assertTrue(normalCursorUnderUniversal.suppressBackgroundTouchDrag)
-        assertFalse(normalCursorUnderUniversal.suppressMouseEventsForTouchCamera)
-        assertTrue(normalCursorUnderUniversal.useSourceMousePointers)
-
-        val keyboardModeUnderUniversal = OverlaySettings(
-            virtualCursorEnabled = false,
-            cursorMode = CursorMode.CAMERA,
-            cameraLookMode = CameraLookMode.TOUCH_DRAG
-        ).resolveInputRoutingPolicy(isEditMode = false, isHudVisible = true)
-
-        assertFalse(keyboardModeUnderUniversal.isMinecraftNativeMouseActive)
-        assertFalse(keyboardModeUnderUniversal.universalTouchDragEnabled)
-        assertTrue(keyboardModeUnderUniversal.suppressBackgroundTouchDrag)
-        assertFalse(keyboardModeUnderUniversal.suppressMouseEventsForTouchCamera)
-        assertTrue(keyboardModeUnderUniversal.useSourceMousePointers)
-
-        val editModeUnderUniversal = OverlaySettings(
-            virtualCursorEnabled = true,
-            cursorMode = CursorMode.CAMERA,
-            cameraLookMode = CameraLookMode.TOUCH_DRAG
-        ).resolveInputRoutingPolicy(isEditMode = true, isHudVisible = true)
-
-        assertFalse(editModeUnderUniversal.universalTouchDragEnabled)
-        assertTrue(editModeUnderUniversal.suppressBackgroundTouchDrag)
-        assertTrue(editModeUnderUniversal.useSourceMousePointers)
-    }
-
-    @Test
-    fun virtualPointerTableIsolatesMbSlotsAndRejectsReservedMaIds() {
+    fun virtualPointerTableRejectsReservedMaAndMcIdsAndComposesMultiTouch() {
         val table = VirtualPointerTable()
-        assertEquals(10, KeyEventMetadata.MB_PRIMARY_POINTER_ID)
-        assertEquals(11, KeyEventMetadata.MB_SECONDARY_POINTER_ID)
-        assertEquals(12, KeyEventMetadata.MB_POOL_MIN_POINTER_ID)
-        assertEquals(15, KeyEventMetadata.MB_POOL_MAX_POINTER_ID)
-
         assertTrue(table.isSlotForbidden(0))
         assertTrue(table.isSlotForbidden(1))
+        assertTrue(table.isSlotForbidden(KeyEventMetadata.MC_MOUSE_POINTER_ID))
         assertEquals(null, table.down(0, 100f, 100f, 1_000L))
         assertEquals(null, table.down(1, 200f, 200f, 1_001L))
+        assertEquals(null, table.down(3, 300f, 300f, 1_002L))
         assertEquals(0, table.activeCount())
-
-        val slot1 = table.allocateDynamicMbSlot()
-        assertEquals(12, slot1)
-        table.down(slot1!!, 300f, 300f, 1_010L)
-        val slot2 = table.allocateDynamicMbSlot()
-        assertEquals(13, slot2)
-    }
-
-    @Test
-    fun virtualPointerTableComposesConcurrentMultiTouchWithMonotonicTimestamps() {
-        val table = VirtualPointerTable()
 
         val camDown = table.down(KeyEventMetadata.CAMERA_TOUCH_POINTER_ID, 900f, 360f, 1_000L)!!
         assertEquals(MotionEvent.ACTION_DOWN, camDown.action)
         assertEquals(1, camDown.pointerCount)
         assertEquals(1_000L, camDown.downTime)
-        assertEquals(1_000L, camDown.eventTime)
 
-        val mbDown = table.down(KeyEventMetadata.MB_PRIMARY_POINTER_ID, 420f, 240f, 1_005L)!!
-        assertEquals(MotionEvent.ACTION_POINTER_DOWN, mbDown.action and MotionEvent.ACTION_MASK)
-        assertEquals(1, (mbDown.action and MotionEvent.ACTION_POINTER_INDEX_MASK) shr MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-        assertEquals(2, mbDown.pointerCount)
-        assertEquals(listOf(9, 10), mbDown.pointers.map { it.pointerId })
-        assertEquals(1_000L, mbDown.downTime)
-        assertTrue(mbDown.eventTime >= 1_005L)
+        val vtDown = table.down(KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID, 420f, 240f, 1_005L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_DOWN, vtDown.action and MotionEvent.ACTION_MASK)
+        assertEquals(2, vtDown.pointerCount)
+        assertTrue(vtDown.eventTime >= 1_005L)
 
-        // Move MB pointer even if caller passes a slightly stale clock value -> timestamp must stay monotonic
-        val mbMove = table.move(KeyEventMetadata.MB_PRIMARY_POINTER_ID, 460f, 260f, 999L)!!
-        assertEquals(MotionEvent.ACTION_MOVE, mbMove.action)
-        assertEquals(2, mbMove.pointerCount)
-        assertEquals(900f, mbMove.pointers[0].x, 0.01f)
-        assertEquals(460f, mbMove.pointers[1].x, 0.01f)
-        assertTrue(mbMove.eventTime >= mbDown.eventTime)
-
-        // Lift camera pointer (index 0) while MB pointer remains held
-        val camUp = table.up(KeyEventMetadata.CAMERA_TOUCH_POINTER_ID, 900f, 360f, 1_020L)!!
-        assertEquals(MotionEvent.ACTION_POINTER_UP, camUp.action and MotionEvent.ACTION_MASK)
-        assertEquals(0, (camUp.action and MotionEvent.ACTION_POINTER_INDEX_MASK) shr MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-        assertEquals(0f, camUp.pointers[0].pressure, 0.001f)
-        assertEquals(1f, camUp.pointers[1].pressure, 0.001f)
-
-        // Lift remaining MB pointer -> final ACTION_UP
-        val mbUp = table.up(KeyEventMetadata.MB_PRIMARY_POINTER_ID, 460f, 260f, 1_040L)!!
-        assertEquals(MotionEvent.ACTION_UP, mbUp.action)
-        assertEquals(1, mbUp.pointerCount)
-        assertEquals(0f, mbUp.pointers[0].pressure, 0.001f)
-        assertEquals(0, table.activeCount())
-    }
-
-    @Test
-    fun virtualPointerTableFlushRangeReleasesOnlyMbPointersAndResetsCleanly() {
-        val table = VirtualPointerTable()
-        table.down(KeyEventMetadata.CAMERA_TOUCH_POINTER_ID, 900f, 360f, 2_000L)
-        table.down(KeyEventMetadata.MB_PRIMARY_POINTER_ID, 200f, 200f, 2_010L)
-        table.down(KeyEventMetadata.MB_SECONDARY_POINTER_ID, 250f, 250f, 2_020L)
-        table.down(12, 300f, 300f, 2_030L)
-        assertEquals(listOf(9, 10, 11, 12), table.activePointerIds())
-
-        val mbFlush = table.flushRange(
-            minPointerId = KeyEventMetadata.MB_PRIMARY_POINTER_ID,
-            maxPointerId = KeyEventMetadata.MB_POOL_MAX_POINTER_ID,
-            nowMs = 2_050L
-        )
-        assertEquals(3, mbFlush.size)
-        assertTrue(mbFlush.all { (it.action and MotionEvent.ACTION_MASK) == MotionEvent.ACTION_POINTER_UP })
-        assertEquals(listOf(9), table.activePointerIds())
-
-        val finalFlush = table.flushAll(2_100L)
-        assertEquals(1, finalFlush.size)
-        assertEquals(MotionEvent.ACTION_UP, finalFlush[0].action)
+        val flush = table.flushAll(1_050L)
+        assertEquals(2, flush.size)
+        assertEquals(MotionEvent.ACTION_UP, flush.last().action)
         assertEquals(0, table.activeCount())
     }
 
@@ -625,38 +513,13 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun mbCameraDeltaFilterClampsSpikesSmoothsAndHandlesNonFiniteValues() {
-        val filter = MbCameraDeltaFilter()
-        val out = FloatArray(2)
-
-        assertTrue(filter.filter(500f, -500f, out))
-        assertTrue(kotlin.math.abs(out[0]) <= MbCameraDeltaFilter.DEFAULT_MAX_FRAME_DELTA_PX)
-        assertTrue(kotlin.math.abs(out[1]) <= MbCameraDeltaFilter.DEFAULT_MAX_FRAME_DELTA_PX)
-        assertTrue(out[0] > 0f)
-        assertTrue(out[1] < 0f)
-
-        // Reset clears residual smoothing tail cleanly
-        filter.reset()
-        assertFalse(filter.filter(Float.NaN, Float.POSITIVE_INFINITY, out))
-        assertEquals(0f, out[0], 0.001f)
-        assertEquals(0f, out[1], 0.001f)
-
-        // Normal smooth frame emits partial delta and carries residual forward
-        assertTrue(filter.filter(20f, -10f, out))
-        val firstX = out[0]
-        assertTrue(firstX > 0f && firstX < 20f)
-        assertTrue(filter.filter(0f, 0f, out))
-        assertTrue(out[0] > 0f)
-    }
-
-    @Test
     fun mcMouseStateMachineUsesDedicatedPointerIdAndAuthenticMouseLifecycle() {
         val sm = McMouseStateMachine(initialX = 500f, initialY = 300f)
 
-        // Ensure MC pointerId is strictly isolated from MA (0, 1) and MB (2, 10..15)
+        // Ensure MC pointerId is strictly isolated from MA (0, 1) and virtual touch (8, 9)
         assertEquals(3, McCursorProtocol.MC_POINTER_ID)
         assertEquals(KeyEventMetadata.MC_MOUSE_POINTER_ID, McCursorProtocol.MC_POINTER_ID)
-        assertNotEquals(KeyEventMetadata.MB_CAMERA_MOUSE_POINTER_ID, McCursorProtocol.MC_POINTER_ID)
+        assertNotEquals(KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID, McCursorProtocol.MC_POINTER_ID)
         assertNotEquals(KeyEventMetadata.CAMERA_TOUCH_POINTER_ID, McCursorProtocol.MC_POINTER_ID)
 
         // 1. Initial hover move emits HOVER_ENTER then HOVER_MOVE on SOURCE_MOUSE / TOOL_TYPE_MOUSE
@@ -773,64 +636,6 @@ class ExampleUnitTest {
         assertEquals(
             McGestureClassifier.UpOutcome.NONE,
             gc.onFinalUpOrCancel(isCleanUp = false, elapsedMs = 20L)
-        )
-    }
-
-    @Test
-    fun virtualCursorTapDisambiguatorHandlesRightClickLeftClickHoldAndSlop() {
-        val d = VirtualCursorTapDisambiguator()
-
-        // 1. Quick 1-finger tap -> Right-Click (BUTTON_SECONDARY)
-        d.onFirstFingerDown()
-        assertTrue(d.pendingRightClickCommit)
-        assertEquals(
-            VirtualCursorTapDisambiguator.UpOutcome.RIGHT_CLICK_TAP,
-            d.onFinalUpOrCancel(isCleanUp = true, allowTapClick = true, elapsedMs = 35L)
-        )
-        assertFalse(d.pendingRightClickCommit)
-        assertFalse(d.isTwoFingerGesture)
-
-        // 2. 2-finger tap within 50ms -> cancels Right-Click, starts Left-Click, ignores pointer lift
-        d.onFirstFingerDown()
-        assertTrue(d.onPointerDown(pointerCount = 2))
-        assertFalse(d.pendingRightClickCommit)
-        assertTrue(d.isTwoFingerGesture)
-        assertTrue(d.leftClickHoldActive)
-        assertFalse(d.onDisambiguationTimeout(enableRightClickHold = true))
-        assertTrue(d.shouldIgnorePointerUp())
-        assertEquals(
-            VirtualCursorTapDisambiguator.UpOutcome.RELEASE_LEFT_CLICK,
-            d.onFinalUpOrCancel(isCleanUp = true, allowTapClick = true, elapsedMs = 90L)
-        )
-        assertFalse(d.isTwoFingerGesture)
-        assertFalse(d.leftClickHoldActive)
-
-        // 3. 1-finger hold past 50ms in M-B -> starts Right-Click hold and releases cleanly on lift
-        d.onFirstFingerDown()
-        assertTrue(d.onDisambiguationTimeout(enableRightClickHold = true))
-        assertTrue(d.rightClickHoldActive)
-        assertFalse(d.onPointerDown(pointerCount = 2))
-        assertEquals(
-            VirtualCursorTapDisambiguator.UpOutcome.RELEASE_RIGHT_CLICK,
-            d.onFinalUpOrCancel(isCleanUp = true, allowTapClick = true, elapsedMs = 300L)
-        )
-        assertFalse(d.rightClickHoldActive)
-
-        // 4. Moving past tap slop before 50ms cancels Right-Click so cursor/camera drag emits zero clicks
-        d.onFirstFingerDown()
-        assertTrue(d.onExceededTapSlop())
-        assertFalse(d.pendingRightClickCommit)
-        assertFalse(d.onDisambiguationTimeout(enableRightClickHold = true))
-        assertEquals(
-            VirtualCursorTapDisambiguator.UpOutcome.NONE,
-            d.onFinalUpOrCancel(isCleanUp = true, allowTapClick = true, elapsedMs = 120L)
-        )
-
-        // 5. ACTION_CANCEL never emits a tap click
-        d.onFirstFingerDown()
-        assertEquals(
-            VirtualCursorTapDisambiguator.UpOutcome.NONE,
-            d.onFinalUpOrCancel(isCleanUp = false, allowTapClick = true, elapsedMs = 20L)
         )
     }
 

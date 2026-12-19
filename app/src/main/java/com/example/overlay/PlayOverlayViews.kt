@@ -1776,131 +1776,6 @@ class PlayToggleBallView(
 }
 
 /**
- * Click-through PojavLauncher-style virtual mouse arrow pointer window.
- * Attached with FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE so injected SOURCE_MOUSE events
- * pass right through the arrow tip at (0, 0) into Minecraft underneath.
- */
-@SuppressLint("ViewConstructor")
-class VirtualMousePointerView(
-    context: Context,
-    initialSizeDp: Float
-) : View(context) {
-
-    private val density = resources.displayMetrics.density
-    private var sizePx = (initialSizeDp.coerceIn(16f, 48f) * density).roundToInt().coerceAtLeast(24)
-
-    private val arrowPath = Path()
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = 0xFFFFFFFF.toInt()
-    }
-    private val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 1.8f * density
-        strokeJoin = Paint.Join.ROUND
-        color = 0xFF121212.toInt()
-    }
-    private val hotspotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = 0xFFE5E5EA.toInt()
-    }
-
-    init {
-        isFocusable = false
-        isFocusableInTouchMode = false
-        rebuildArrowPath()
-    }
-
-    fun updateSizeDp(sizeDp: Float) {
-        val next = (sizeDp.coerceIn(16f, 48f) * density).roundToInt().coerceAtLeast(24)
-        if (next != sizePx) {
-            sizePx = next
-            rebuildArrowPath()
-            requestLayout()
-            invalidate()
-        }
-    }
-
-    private fun rebuildArrowPath() {
-        val s = sizePx.toFloat()
-        arrowPath.reset()
-        // Sharp tip sits pixel-exact at (0.5, 0.5) so translationX/Y aligns directly with click hotspot
-        arrowPath.moveTo(0.5f, 0.5f)
-        arrowPath.lineTo(0.5f, s * 0.88f)
-        arrowPath.lineTo(s * 0.28f, s * 0.66f)
-        arrowPath.lineTo(s * 0.48f, s * 0.96f)
-        arrowPath.lineTo(s * 0.62f, s * 0.88f)
-        arrowPath.lineTo(s * 0.43f, s * 0.59f)
-        arrowPath.lineTo(s * 0.78f, s * 0.59f)
-        arrowPath.close()
-    }
-
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        setMeasuredDimension(sizePx, sizePx)
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        canvas.drawPath(arrowPath, fillPaint)
-        canvas.drawPath(arrowPath, outlinePaint)
-        canvas.drawCircle(2.0f * density.coerceAtMost(1.5f), 2.0f * density.coerceAtMost(1.5f), 1.8f * density, hotspotPaint)
-    }
-}
-
-/**
- * Full-screen hardware-accelerated click-through container hosting [VirtualMousePointerView].
- * Moves the arrow strictly via RenderNode `translationX` / `translationY` (zero `updateViewLayout`
- * Binder IPC per frame) and compensates for any display cutout/notch inset via [getLocationOnScreen].
- */
-@SuppressLint("ViewConstructor")
-class VirtualMousePointerOverlay(
-    context: Context,
-    initialSizeDp: Float
-) : FrameLayout(context) {
-
-    private val pointerView = VirtualMousePointerView(context, initialSizeDp)
-    private val locationOnScreen = IntArray(2)
-    private var screenOffsetX: Float = 0f
-    private var screenOffsetY: Float = 0f
-    private var lastRawX: Float = 640f
-    private var lastRawY: Float = 360f
-    private var hasPosition: Boolean = false
-
-    init {
-        isFocusable = false
-        isFocusableInTouchMode = false
-        isClickable = false
-        isLongClickable = false
-        clipChildren = false
-        clipToPadding = false
-        setBackgroundColor(Color.TRANSPARENT)
-        addView(pointerView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-    }
-
-    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        super.onLayout(changed, left, top, right, bottom)
-        getLocationOnScreen(locationOnScreen)
-        screenOffsetX = locationOnScreen[0].toFloat()
-        screenOffsetY = locationOnScreen[1].toFloat()
-        if (hasPosition) {
-            pointerView.translationX = lastRawX - screenOffsetX
-            pointerView.translationY = lastRawY - screenOffsetY
-        }
-    }
-
-    fun updateSizeDp(sizeDp: Float) {
-        pointerView.updateSizeDp(sizeDp)
-    }
-
-    fun updateCursorPosition(rawX: Float, rawY: Float) {
-        lastRawX = rawX
-        lastRawY = rawY
-        hasPosition = true
-        pointerView.translationX = rawX - screenOffsetX
-        pointerView.translationY = rawY - screenOffsetY
-    }
-}
-
-/**
  * Zero-overdraw, full-screen transparent touch-to-mouse surface attached strictly BELOW all
  * overlay control windows, floating toggle ball, and cursor mode button whenever Virtual Cursor is ON.
  *
@@ -1911,121 +1786,7 @@ class VirtualMousePointerOverlay(
  *   touched — zero idle CPU usage) for silky-smooth, lag-free camera panning & cursor motion.
  * - Handles multi-touch pointer IDs independently so one finger can pan the camera while another
  *   finger presses LB, RB, WASD, or macros simultaneously without jumps or freezes.
- * - Supports quick single-tap click in Visible Cursor Mode and Touch-Drag Mode (MB) without phantom drags.
  */
-/**
- * Pure, unit-testable state machine disambiguating:
- * - 1-finger quick tap -> Right-Click (`BUTTON_SECONDARY`, 45ms pulse)
- * - 1-finger hold/drag past 50ms (when [enableRightClickHold] is true, e.g., M-B Blox Fruits) ->
- *   holds `BUTTON_SECONDARY` with `ACTION_MOVE` until all fingers lift
- * - 2-finger tap/hold within 50ms -> cancels pending Right-Click, marks [isTwoFingerGesture] = true,
- *   and fires Left-Click (`BUTTON_PRIMARY`), ignoring remaining finger lifts until final `ACTION_UP`/`CANCEL`.
- * - Early movement past tap slop before 50ms -> cancels pending Right-Click for clean cursor/camera drag.
- */
-internal class VirtualCursorTapDisambiguator {
-    enum class UpOutcome {
-        NONE,
-        RELEASE_LEFT_CLICK,
-        RELEASE_RIGHT_CLICK,
-        RIGHT_CLICK_TAP
-    }
-
-    var isTwoFingerGesture: Boolean = false
-        private set
-    var pendingRightClickCommit: Boolean = false
-        private set
-    var rightClickHoldActive: Boolean = false
-        private set
-    var leftClickHoldActive: Boolean = false
-        private set
-    var exceededTapSlop: Boolean = false
-        private set
-
-    fun onFirstFingerDown() {
-        reset()
-        pendingRightClickCommit = true
-    }
-
-    /**
-     * Returns `true` when the 2nd finger cancels the pending Right-Click and starts Left-Click.
-     */
-    fun onPointerDown(pointerCount: Int): Boolean {
-        if (pointerCount >= 2 &&
-            pendingRightClickCommit &&
-            !isTwoFingerGesture &&
-            !exceededTapSlop &&
-            !rightClickHoldActive
-        ) {
-            pendingRightClickCommit = false
-            isTwoFingerGesture = true
-            leftClickHoldActive = true
-            return true
-        }
-        return false
-    }
-
-    /**
-     * Called when the 50ms disambiguation timer expires without a 2nd finger or slop movement.
-     * Returns `true` when a held Right-Click (`BUTTON_SECONDARY`) should start immediately.
-     */
-    fun onDisambiguationTimeout(enableRightClickHold: Boolean): Boolean {
-        if (!pendingRightClickCommit || isTwoFingerGesture || exceededTapSlop) {
-            pendingRightClickCommit = false
-            return false
-        }
-        pendingRightClickCommit = false
-        if (enableRightClickHold) {
-            rightClickHoldActive = true
-            return true
-        }
-        return false
-    }
-
-    /**
-     * Returns `true` when this movement just crossed tap slop and cancelled any pending Right-Click.
-     */
-    fun onExceededTapSlop(): Boolean {
-        if (exceededTapSlop) return false
-        exceededTapSlop = true
-        val cancelled = pendingRightClickCommit
-        pendingRightClickCommit = false
-        return cancelled
-    }
-
-    /**
-     * Returns `true` when lifting a secondary/remaining pointer should be ignored because a
-     * 2-finger Left-Click gesture is currently active.
-     */
-    fun shouldIgnorePointerUp(): Boolean = isTwoFingerGesture
-
-    fun onFinalUpOrCancel(isCleanUp: Boolean, allowTapClick: Boolean, elapsedMs: Long): UpOutcome {
-        val outcome = when {
-            isTwoFingerGesture -> {
-                if (leftClickHoldActive) UpOutcome.RELEASE_LEFT_CLICK else UpOutcome.NONE
-            }
-            rightClickHoldActive -> UpOutcome.RELEASE_RIGHT_CLICK
-            isCleanUp && allowTapClick && !exceededTapSlop && elapsedMs <= QUICK_TAP_MAX_MS -> {
-                UpOutcome.RIGHT_CLICK_TAP
-            }
-            else -> UpOutcome.NONE
-        }
-        reset()
-        return outcome
-    }
-
-    fun reset() {
-        isTwoFingerGesture = false
-        pendingRightClickCommit = false
-        rightClickHoldActive = false
-        leftClickHoldActive = false
-        exceededTapSlop = false
-    }
-
-    companion object {
-        const val DISAMBIGUATION_WINDOW_MS = 50L
-        const val QUICK_TAP_MAX_MS = 450L
-    }
-}
 
 @SuppressLint("ViewConstructor")
 class FullScreenVirtualMouseSurfaceView(
@@ -2048,9 +1809,6 @@ class FullScreenVirtualMouseSurfaceView(
         private set
 
     @Volatile
-    var isTouchDragMode: Boolean = false
-
-    @Volatile
     var consumeAllRawMouseEvents: Boolean = false
 
     @Volatile
@@ -2071,8 +1829,6 @@ class FullScreenVirtualMouseSurfaceView(
     private val motionProcessor = CameraMotionProcessor(density)
     private val physicalMouseReader = PhysicalMouseDeltaReader()
     private val choreographer: Choreographer = Choreographer.getInstance()
-    private val gestureHandler = Handler(Looper.getMainLooper())
-    private val tapDisambiguator = VirtualCursorTapDisambiguator()
     private val frameDeltaBuf = FloatArray(2)
     private var vsyncRunning = false
 
@@ -2087,23 +1843,13 @@ class FullScreenVirtualMouseSurfaceView(
     private var hasMoved = false
     private var exceededTapSlop = false
     private var startedDrag = false
-    private val rightClickCommitRunnable = Runnable {
-        if (!isFingerDown || !isTouchDragMode) return@Runnable
-        if (tapDisambiguator.onDisambiguationTimeout(enableRightClickHold = isTouchDragMode)) {
-            onRightClickHoldChanged(true)
-        }
-    }
 
     private val vsyncCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             if (!vsyncRunning) return
             if (motionProcessor.consumeFrameDelta(frameDeltaBuf)) {
-                if (isTouchDragMode && !isFingerDown && physicalMouseButtonsDownMask == 0) {
-                    onHoverCursorDelta(frameDeltaBuf[0], frameDeltaBuf[1])
-                } else {
-                    hasMoved = true
-                    onMoveCursorDelta(frameDeltaBuf[0], frameDeltaBuf[1])
-                }
+                hasMoved = true
+                onMoveCursorDelta(frameDeltaBuf[0], frameDeltaBuf[1])
             }
             if (isFingerDown || physicalMouseButtonsDownMask != 0 || motionProcessor.hasPendingMotion()) {
                 choreographer.postFrameCallback(this)
@@ -2122,12 +1868,10 @@ class FullScreenVirtualMouseSurfaceView(
     }
 
     override fun onDetachedFromWindow() {
-        gestureHandler.removeCallbacks(rightClickCommitRunnable)
         stopVsyncLoop()
         motionProcessor.reset()
         physicalMouseReader.reset()
         physicalMouseButtonsDownMask = 0
-        tapDisambiguator.reset()
         super.onDetachedFromWindow()
     }
 
@@ -2191,7 +1935,7 @@ class FullScreenVirtualMouseSurfaceView(
         val moved = physicalMouseReader.feedEvent(
             event = event,
             processor = motionProcessor,
-            isVisibleCursorMode = isTouchDragMode,
+            isVisibleCursorMode = false,
             accelerationEnabled = accelerationEnabled,
             accelerationStrength = accelerationStrength,
             smoothingAmount = cameraSmoothing
@@ -2240,7 +1984,6 @@ class FullScreenVirtualMouseSurfaceView(
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                gestureHandler.removeCallbacks(rightClickCommitRunnable)
                 isFingerDown = true
                 activePointerId = event.getPointerId(0)
                 downX = event.getX(0)
@@ -2252,38 +1995,15 @@ class FullScreenVirtualMouseSurfaceView(
                 hasMoved = false
                 exceededTapSlop = false
                 motionProcessor.reset()
-                if (isTouchDragMode) {
-                    // Defer shrinking the full-screen overlay until movement exceeds tap slop so
-                    // 2-finger taps are ALWAYS captured cleanly without leaking touches into Roblox.
-                    startedDrag = false
-                    tapDisambiguator.onFirstFingerDown()
-                    gestureHandler.postDelayed(
-                        rightClickCommitRunnable,
-                        VirtualCursorTapDisambiguator.DISAMBIGUATION_WINDOW_MS
-                    )
-                } else {
-                    // Mode A (Native Mouse / Minecraft): UNTOUCHED
-                    startedDrag = true
-                    onDragStarted()
-                    startVsyncLoopIfNeeded()
-                }
+                // Mode A (Native Mouse / Minecraft): UNTOUCHED
+                startedDrag = true
+                onDragStarted()
+                startVsyncLoopIfNeeded()
                 return true
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 isFingerDown = true
-                if (isTouchDragMode) {
-                    if (tapDisambiguator.onPointerDown(event.pointerCount)) {
-                        gestureHandler.removeCallbacks(rightClickCommitRunnable)
-                        stopVsyncLoop()
-                        motionProcessor.reset()
-                        onLeftClickHoldChanged(true)
-                        return true
-                    }
-                    if (tapDisambiguator.isTwoFingerGesture) {
-                        return true
-                    }
-                }
                 // Keep activePointerId locked on the primary finger without resetting or stuttering
                 if (activePointerId == MotionEvent.INVALID_POINTER_ID) {
                     val idx = event.actionIndex
@@ -2298,9 +2018,6 @@ class FullScreenVirtualMouseSurfaceView(
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (tapDisambiguator.isTwoFingerGesture) {
-                    return true
-                }
                 var pIdx = event.findPointerIndex(activePointerId)
                 if (pIdx < 0) {
                     if (event.pointerCount <= 0) return true
@@ -2314,22 +2031,6 @@ class FullScreenVirtualMouseSurfaceView(
                     return true
                 }
 
-                if (tapDisambiguator.rightClickHoldActive) {
-                    val curX = event.getX(pIdx)
-                    val curY = event.getY(pIdx)
-                    val dx = curX - lastX
-                    val dy = curY - lastY
-                    lastX = curX
-                    lastY = curY
-                    lastSampleTimeMs = event.eventTime
-                    if (dx != 0f || dy != 0f) {
-                        onRightClickDragDelta(dx, dy)
-                    }
-                    return true
-                }
-
-                val touchDragMode = isTouchDragMode
-                val tapMode = touchDragMode
                 val accelOn = accelerationEnabled
                 val accelStrength = accelerationStrength
                 val smoothing = cameraSmoothing
@@ -2347,15 +2048,8 @@ class FullScreenVirtualMouseSurfaceView(
                         hypot((hx - downX).toDouble(), (hy - downY).toDouble()).toFloat() > tapSlopPx
                     ) {
                         exceededTapSlop = true
-                        if (tapDisambiguator.onExceededTapSlop()) {
-                            gestureHandler.removeCallbacks(rightClickCommitRunnable)
-                        }
-                        if (tapMode && !startedDrag) {
-                            startedDrag = true
-                            onDragStarted()
-                        }
                     }
-                    if ((!tapMode || exceededTapSlop) && (dx != 0f || dy != 0f)) {
+                    if (dx != 0f || dy != 0f) {
                         motionProcessor.pushSample(
                             rawDxPx = dx,
                             rawDyPx = dy,
@@ -2381,15 +2075,8 @@ class FullScreenVirtualMouseSurfaceView(
                     hypot((curX - downX).toDouble(), (curY - downY).toDouble()).toFloat() > tapSlopPx
                 ) {
                     exceededTapSlop = true
-                    if (tapDisambiguator.onExceededTapSlop()) {
-                        gestureHandler.removeCallbacks(rightClickCommitRunnable)
-                    }
-                    if (tapMode && !startedDrag) {
-                        startedDrag = true
-                        onDragStarted()
-                    }
                 }
-                if ((!tapMode || exceededTapSlop) && (dx != 0f || dy != 0f)) {
+                if (dx != 0f || dy != 0f) {
                     motionProcessor.pushSample(
                         rawDxPx = dx,
                         rawDyPx = dy,
@@ -2408,10 +2095,6 @@ class FullScreenVirtualMouseSurfaceView(
             }
 
             MotionEvent.ACTION_POINTER_UP -> {
-                if (tapDisambiguator.shouldIgnorePointerUp()) {
-                    // Ignore lifting fingers during a 2-finger Left-Click so we NEVER emit a stray Right-Click.
-                    return true
-                }
                 val liftedIdx = event.actionIndex
                 val liftedId = event.getPointerId(liftedIdx)
                 if (liftedId == activePointerId) {
@@ -2437,55 +2120,24 @@ class FullScreenVirtualMouseSurfaceView(
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                gestureHandler.removeCallbacks(rightClickCommitRunnable)
-                val isCleanUp = event.actionMasked == MotionEvent.ACTION_UP
-                val elapsedMs = SystemClock.uptimeMillis() - downUptimeMs
-                val tapMode = isTouchDragMode
-
-                val outcome = tapDisambiguator.onFinalUpOrCancel(
-                    isCleanUp = isCleanUp,
-                    allowTapClick = tapMode,
-                    elapsedMs = elapsedMs
-                )
-                when (outcome) {
-                    VirtualCursorTapDisambiguator.UpOutcome.RELEASE_LEFT_CLICK -> {
-                        resetGesture()
-                        onLeftClickHoldChanged(false)
-                        return true
-                    }
-                    VirtualCursorTapDisambiguator.UpOutcome.RELEASE_RIGHT_CLICK -> {
-                        resetGesture()
-                        onRightClickHoldChanged(false)
-                        return true
-                    }
-                    VirtualCursorTapDisambiguator.UpOutcome.RIGHT_CLICK_TAP -> {
-                        resetGesture()
-                        onRightClickTap()
-                        return true
-                    }
-                    VirtualCursorTapDisambiguator.UpOutcome.NONE -> {
-                        if ((!tapMode || startedDrag) && motionProcessor.flushResidual(frameDeltaBuf)) {
-                            hasMoved = true
-                            onMoveCursorDelta(frameDeltaBuf[0], frameDeltaBuf[1])
-                        }
-                        val moved = hasMoved && startedDrag
-                        resetGesture()
-                        onDragFinished(moved)
-                        return true
-                    }
+                if (motionProcessor.flushResidual(frameDeltaBuf)) {
+                    hasMoved = true
+                    onMoveCursorDelta(frameDeltaBuf[0], frameDeltaBuf[1])
                 }
+                val moved = hasMoved && startedDrag
+                resetGesture()
+                onDragFinished(moved)
+                return true
             }
         }
         return true
     }
 
     fun resetGesture() {
-        gestureHandler.removeCallbacks(rightClickCommitRunnable)
         stopVsyncLoop()
         motionProcessor.reset()
         physicalMouseReader.reset()
         physicalMouseButtonsDownMask = 0
-        tapDisambiguator.reset()
         isFingerDown = false
         activePointerId = MotionEvent.INVALID_POINTER_ID
         hasMoved = false
@@ -2515,10 +2167,9 @@ class FullScreenVirtualMouseSurfaceView(
 
 /**
  * Pinned, non-draggable floating Mode Cycle Button visible across all overlay layouts and modes.
- * Tapping cycles sequentially through:
+ * Tapping toggles between:
  *  - M-A: Native Mouse Mode
- *  - M-B: Universal Touch-Drag Mode
- *  - M-C: Normal Virtual Mouse Mode
+ *  - M-C: Virtual Mouse Mode
  */
 @SuppressLint("ViewConstructor")
 class PlayCursorModeToggleView(
@@ -2560,7 +2211,6 @@ class PlayCursorModeToggleView(
     }
 
     private val rectF = RectF()
-    private val touchArcRect = RectF()
     private val cursorIconPath = Path()
     private val cornerRadius = 14f * density
     private val touchSlopOutTolerancePx = 8f * density
@@ -2642,13 +2292,6 @@ class PlayCursorModeToggleView(
                 iconFillPaint.color = 0xFFE5E5EA.toInt()
                 labelPaint.color = 0xFFFFFFFF.toInt()
             }
-            mode == OverlayInputMode.MODE_B_TOUCH_DRAG -> {
-                bgPaint.color = 0xF015241F.toInt()
-                borderPaint.color = 0xFF00E5A3.toInt()
-                iconStrokePaint.color = 0xFF00E5A3.toInt()
-                iconFillPaint.color = 0xFF66FFD1.toInt()
-                labelPaint.color = 0xFF00E5A3.toInt()
-            }
             else -> {
                 bgPaint.color = 0xF21A2433.toInt()
                 borderPaint.color = 0xFF4DA6FF.toInt()
@@ -2682,15 +2325,6 @@ class PlayCursorModeToggleView(
                 canvas.drawLine(cx + r * 0.45f, cy, cx + r + tick, cy, iconStrokePaint)
                 canvas.drawLine(cx, cy - r - tick, cx, cy - r * 0.45f, iconStrokePaint)
                 canvas.drawLine(cx, cy + r * 0.45f, cx, cy + r + tick, iconStrokePaint)
-            }
-            OverlayInputMode.MODE_B_TOUCH_DRAG -> {
-                // Mode B glyph: sweep-drag touch arc + touch anchor dot
-                val cy = h * 0.36f
-                val r = minOf(w, h) * 0.18f
-                touchArcRect.set(cx - r, cy - r, cx + r, cy + r)
-                canvas.drawArc(touchArcRect, -200f, 230f, false, iconStrokePaint)
-                canvas.drawCircle(cx + r * 0.78f, cy + r * 0.25f, 2.3f * density, iconFillPaint)
-                canvas.drawCircle(cx, cy, 2.1f * density, iconStrokePaint)
             }
             OverlayInputMode.MODE_C_VIRTUAL_MOUSE -> {
                 // Mode C glyph: crisp visible pointer arrow
