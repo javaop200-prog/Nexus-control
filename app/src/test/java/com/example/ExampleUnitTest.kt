@@ -7,10 +7,9 @@ import androidx.compose.ui.graphics.Color
 import com.example.data.ProfileJsonSerializer
 import com.example.input.InputDispatcher
 import com.example.input.KeyEventMetadata
-import com.example.input.MouseButtonProtocol
-import com.example.input.MouseButtonStateTracker
-import com.example.input.ShizukuMouseReader
-import com.example.input.VirtualPointerTable
+import com.example.input.RawMouseDaemon
+import com.example.input.UnifiedPointerEngine
+import com.example.input.UnifiedPointerTable
 import com.example.input.executeMacroSequence
 import com.example.model.AppTheme
 import com.example.model.CameraLookMode
@@ -23,10 +22,6 @@ import com.example.model.MouseKeyCodes
 import com.example.model.OverlayControl
 import com.example.model.OverlayInputMode
 import com.example.model.OverlaySettings
-import com.example.overlay.computePhysicalMouseStepDelta
-import com.example.overlay.mc.McCursorProtocol
-import com.example.overlay.mc.McGestureClassifier
-import com.example.overlay.mc.McMouseStateMachine
 import com.example.ui.theme.paletteForTheme
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -176,32 +171,36 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun cameraCursorUsesDedicatedNonConflictingPointerId() {
+    fun cameraAndCursorUseDedicatedNonConflictingPointerIds() {
         assertEquals(20, KeyEventMetadata.POINTER_ID_CAMERA)
-        assertEquals(21, KeyEventMetadata.POINTER_ID_VIRTUAL_CURSOR)
-        assertEquals(20, KeyEventMetadata.CAMERA_TOUCH_POINTER_ID)
-        assertEquals(21, KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID)
-        assertNotEquals(0, KeyEventMetadata.CAMERA_TOUCH_POINTER_ID)
-        assertNotEquals(1, KeyEventMetadata.CAMERA_TOUCH_POINTER_ID)
-        assertNotEquals(
+        assertEquals(21, KeyEventMetadata.POINTER_ID_CURSOR)
+        assertEquals(8, KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID)
+        assertEquals(11, KeyEventMetadata.MAPPED_LMB_POINTER_ID)
+        assertEquals(12, KeyEventMetadata.MAPPED_RMB_POINTER_ID)
+        assertEquals(13, KeyEventMetadata.MAPPED_MMB_POINTER_ID)
+
+        val ids = setOf(
+            0,
+            1,
             KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID,
-            KeyEventMetadata.CAMERA_TOUCH_POINTER_ID
+            KeyEventMetadata.MAPPED_LMB_POINTER_ID,
+            KeyEventMetadata.MAPPED_RMB_POINTER_ID,
+            KeyEventMetadata.MAPPED_MMB_POINTER_ID,
+            KeyEventMetadata.POINTER_ID_CAMERA,
+            KeyEventMetadata.POINTER_ID_CURSOR
         )
-        assertNotEquals(
-            KeyEventMetadata.CAMERA_TOUCH_POINTER_ID,
-            KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID
-        )
+        assertEquals(8, ids.size)
     }
 
     @Test
-    fun cameraDragBoundsUseRightHalfWithTenPercentEdgeMargins() {
-        val bounds = com.example.overlay.computeCameraDragBounds(screenWidthPx = 2000, screenHeightPx = 1000)
-        assertEquals(1500f, bounds.anchorX, 1f)
-        assertEquals(500f, bounds.anchorY, 1f)
-        assertTrue(bounds.minX > 1000f && bounds.minX < bounds.anchorX)
-        assertTrue(bounds.maxX > bounds.anchorX && bounds.maxX < 1960f)
-        assertTrue(bounds.minY > 50f && bounds.minY < bounds.anchorY)
-        assertTrue(bounds.maxY > bounds.anchorY && bounds.maxY < 950f)
+    fun cameraBoundsUse80PxEdgeMarginsAndRightHalfAnchor() {
+        val bounds = UnifiedPointerEngine.computeCameraBounds(screenWidthPx = 2000, screenHeightPx = 1000)
+        assertEquals(1360f, bounds.anchorX, 1f)
+        assertEquals(350f, bounds.anchorY, 1f)
+        assertEquals(80f, bounds.minX, 0.5f)
+        assertEquals(1920f, bounds.maxX, 0.5f)
+        assertEquals(80f, bounds.minY, 0.5f)
+        assertEquals(920f, bounds.maxY, 0.5f)
     }
 
     @Test
@@ -256,72 +255,50 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun physicalMouseDeltaReaderPrefersRelativeAxesAndFallsBackCleanly() {
-        val out = FloatArray(2)
+    fun rawMouseDaemonIgnoresEvAbsParsesSignedHexAndLogsFirstThreeRawLines() {
+        assertEquals(-1, RawMouseDaemon.parseSignedHexInt32("ffffffff"))
+        assertEquals(-5, RawMouseDaemon.parseSignedHexInt32("fffffffb"))
+        assertEquals(12, RawMouseDaemon.parseSignedHexInt32("0000000c"))
 
-        // 1. Non-zero AXIS_RELATIVE_X/Y wins even when absolute coordinates are clamped/identical
-        assertTrue(
-            computePhysicalMouseStepDelta(
-                relX = 14.5f,
-                relY = -6.25f,
-                curX = 1920f,
-                curY = 540f,
-                lastX = 1920f,
-                lastY = 540f,
-                hasLastPosition = true,
-                out = out
-            )
-        )
-        assertEquals(14.5f, out[0], 0.001f)
-        assertEquals(-6.25f, out[1], 0.001f)
+        val parser = RawMouseDaemon.LineParser()
+        val rawLogs = mutableListOf<String>()
+        val moves = mutableListOf<Pair<Int, Int>>()
+        val buttons = mutableListOf<Pair<Int, Boolean>>()
 
-        // 2. When relative axes return 0f, fall back to (curX - lastX, curY - lastY)
-        assertTrue(
-            computePhysicalMouseStepDelta(
-                relX = 0f,
-                relY = 0f,
-                curX = 612f,
-                curY = 390f,
-                lastX = 600f,
-                lastY = 405f,
-                hasLastPosition = true,
-                out = out
-            )
+        val sampleLines = listOf(
+            "/dev/input/event1: EV_ABS       ABS_MT_POSITION_X    00000400",
+            "/dev/input/event1: EV_ABS       ABS_MT_POSITION_Y    00000200",
+            "/dev/input/event4: EV_REL       REL_X                fffffffd            ",
+            "/dev/input/event4: EV_REL       REL_X                ffffffff            ",
+            "/dev/input/event4: EV_REL       REL_Y                00000007            ",
+            "/dev/input/event4: EV_SYN       SYN_REPORT           00000000            ",
+            "/dev/input/event4: EV_KEY       BTN_LEFT             DOWN                ",
+            "/dev/input/event4: EV_KEY       BTN_LEFT             UP                  ",
+            "/dev/input/event4: EV_KEY       BTN_RIGHT            00000001            ",
+            "/dev/input/event4: EV_KEY       BTN_RIGHT            00000000            "
         )
-        assertEquals(12f, out[0], 0.001f)
-        assertEquals(-15f, out[1], 0.001f)
 
-        // 3. Initial sample with 0f relative axes and no prior baseline does not teleport-jump
-        assertFalse(
-            computePhysicalMouseStepDelta(
-                relX = 0f,
-                relY = 0f,
-                curX = 960f,
-                curY = 540f,
-                lastX = 0f,
-                lastY = 0f,
-                hasLastPosition = false,
-                out = out
+        for (line in sampleLines) {
+            parser.feedLine(
+                line = line,
+                onRawSample = { rawLogs.add(it) },
+                onMove = { dx, dy -> moves.add(dx to dy) },
+                onButton = { btn, down -> buttons.add(btn to down) }
             )
-        )
-        assertEquals(0f, out[0], 0.001f)
-        assertEquals(0f, out[1], 0.001f)
+        }
 
-        // 4. Non-finite relative inputs sanitize safely to fallback
-        assertTrue(
-            computePhysicalMouseStepDelta(
-                relX = Float.NaN,
-                relY = Float.POSITIVE_INFINITY,
-                curX = 505f,
-                curY = 302f,
-                lastX = 500f,
-                lastY = 300f,
-                hasLastPosition = true,
-                out = out
-            )
+        assertEquals(3, rawLogs.size)
+        assertTrue(rawLogs.all { it.startsWith("V2_RAW: ") && !it.contains("EV_ABS") })
+        assertEquals(listOf(-4 to 7), moves)
+        assertEquals(
+            listOf(
+                MotionEvent.BUTTON_PRIMARY to true,
+                MotionEvent.BUTTON_PRIMARY to false,
+                MotionEvent.BUTTON_SECONDARY to true,
+                MotionEvent.BUTTON_SECONDARY to false
+            ),
+            buttons
         )
-        assertEquals(5f, out[0], 0.001f)
-        assertEquals(2f, out[1], 0.001f)
     }
 
     @Test
@@ -490,30 +467,18 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun virtualPointerTableRejectsReservedMaAndMcIdsAndComposesMultiTouch() {
-        val table = VirtualPointerTable()
-        assertTrue(table.isSlotForbidden(0))
-        assertTrue(table.isSlotForbidden(1))
-        assertTrue(table.isSlotForbidden(KeyEventMetadata.MC_MOUSE_POINTER_ID))
-        assertEquals(null, table.down(0, 100f, 100f, 1_000L))
-        assertEquals(null, table.down(1, 200f, 200f, 1_001L))
-        assertEquals(null, table.down(3, 300f, 300f, 1_002L))
-        assertEquals(0, table.activeCount())
-
-        val camDown = table.down(KeyEventMetadata.CAMERA_TOUCH_POINTER_ID, 900f, 360f, 1_000L)!!
-        assertEquals(MotionEvent.ACTION_DOWN, camDown.action)
-        assertEquals(1, camDown.pointerCount)
-        assertEquals(1_000L, camDown.downTime)
-
-        val vtDown = table.down(KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID, 420f, 240f, 1_005L)!!
-        assertEquals(MotionEvent.ACTION_POINTER_DOWN, vtDown.action and MotionEvent.ACTION_MASK)
-        assertEquals(2, vtDown.pointerCount)
-        assertTrue(vtDown.eventTime >= 1_005L)
-
-        val flush = table.flushAll(1_050L)
-        assertEquals(2, flush.size)
-        assertEquals(MotionEvent.ACTION_UP, flush.last().action)
-        assertEquals(0, table.activeCount())
+    fun unifiedPointerTableValidatesIdsAndConstantsOnJvm() {
+        assertFalse(UnifiedPointerTable.isValidPointerId(-1))
+        assertFalse(UnifiedPointerTable.isValidPointerId(16))
+        assertFalse(UnifiedPointerTable.isValidPointerId(19))
+        assertFalse(UnifiedPointerTable.isValidPointerId(22))
+        assertTrue(UnifiedPointerTable.isValidPointerId(0))
+        assertTrue(UnifiedPointerTable.isValidPointerId(15))
+        assertTrue(UnifiedPointerTable.isValidPointerId(UnifiedPointerTable.POINTER_ID_CAMERA))
+        assertTrue(UnifiedPointerTable.isValidPointerId(UnifiedPointerTable.POINTER_ID_CURSOR))
+        assertEquals(0.1f, UnifiedPointerTable.ACTIVE_TOUCH_SIZE, 0.0001f)
+        assertEquals(1.0f, UnifiedPointerTable.ACTIVE_TOUCH_PRESSURE, 0.0001f)
+        assertEquals(40L, UnifiedPointerTable.MIN_CLICK_HOLD_MS)
     }
 
     @Test
@@ -521,133 +486,6 @@ class ExampleUnitTest {
         assertTrue(InputDispatcher.MIN_CLICK_PULSE_HOLD_MS in 40L..55L)
         assertEquals(45L, InputDispatcher.MIN_CLICK_PULSE_HOLD_MS)
         assertEquals(40L, InputDispatcher.MACRO_TAP_HOLD_MS)
-    }
-
-    @Test
-    fun mcMouseStateMachineUsesDedicatedPointerIdAndAuthenticMouseLifecycle() {
-        val sm = McMouseStateMachine(initialX = 500f, initialY = 300f)
-
-        // Ensure MC pointerId is strictly isolated from MA (0, 1) and virtual touch (8, 9)
-        assertEquals(3, McCursorProtocol.MC_POINTER_ID)
-        assertEquals(KeyEventMetadata.MC_MOUSE_POINTER_ID, McCursorProtocol.MC_POINTER_ID)
-        assertNotEquals(KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID, McCursorProtocol.MC_POINTER_ID)
-        assertNotEquals(KeyEventMetadata.CAMERA_TOUCH_POINTER_ID, McCursorProtocol.MC_POINTER_ID)
-
-        // 1. Initial hover move emits HOVER_ENTER then HOVER_MOVE on SOURCE_MOUSE / TOOL_TYPE_MOUSE
-        val hover = sm.planMove(520f, 310f, 20f, 10f, nowMs = 100L)
-        assertEquals(listOf(MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE), hover.map { it.action })
-        assertTrue(hover.all { it.pointerId == McCursorProtocol.MC_POINTER_ID })
-        assertTrue(hover.all { it.source == InputDevice.SOURCE_MOUSE && it.toolType == MotionEvent.TOOL_TYPE_MOUSE })
-
-        // 2. Left-click press -> drag move -> release emits authentic full lifecycle with preserved downTime
-        val down = sm.planButton(MotionEvent.BUTTON_PRIMARY, pressed = true, x = 520f, y = 310f, nowMs = 120L)
-        assertEquals(
-            listOf(MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_DOWN, MotionEvent.ACTION_BUTTON_PRESS),
-            down.map { it.action }
-        )
-        assertEquals(MotionEvent.BUTTON_PRIMARY, down.last().buttonState)
-        assertEquals(MotionEvent.BUTTON_PRIMARY, down.last().actionButton)
-        val dt = down[1].downTime
-        assertEquals(dt, down[2].downTime)
-
-        val drag = sm.planMove(580f, 340f, 60f, 30f, nowMs = 140L)
-        assertEquals(listOf(MotionEvent.ACTION_MOVE), drag.map { it.action })
-        assertEquals(dt, drag[0].downTime)
-        assertEquals(MotionEvent.BUTTON_PRIMARY, drag[0].buttonState)
-        assertEquals(McCursorProtocol.MC_POINTER_ID, drag[0].pointerId)
-
-        val up = sm.planButton(MotionEvent.BUTTON_PRIMARY, pressed = false, x = 580f, y = 340f, nowMs = 170L)
-        assertEquals(
-            listOf(MotionEvent.ACTION_BUTTON_RELEASE, MotionEvent.ACTION_UP, MotionEvent.ACTION_HOVER_MOVE),
-            up.map { it.action }
-        )
-        assertEquals(MotionEvent.BUTTON_PRIMARY, up[0].actionButton)
-        assertEquals(0, up[0].buttonState)
-        assertEquals(dt, up[0].downTime)
-        assertEquals(dt, up[1].downTime)
-        assertEquals(0, sm.activeButtons)
-
-        // 3. Right-click (BUTTON_SECONDARY) + chord with primary keeps stream alive until both release
-        val rmbDown = sm.planButton(MotionEvent.BUTTON_SECONDARY, pressed = true, x = 580f, y = 340f, nowMs = 200L)
-        assertEquals(MotionEvent.BUTTON_SECONDARY, rmbDown.last().actionButton)
-        assertEquals(MotionEvent.BUTTON_SECONDARY, rmbDown.last().buttonState)
-
-        val chordDown = sm.planButton(MotionEvent.BUTTON_PRIMARY, pressed = true, x = 580f, y = 340f, nowMs = 210L)
-        assertEquals(listOf(MotionEvent.ACTION_BUTTON_PRESS), chordDown.map { it.action })
-        assertEquals(MotionEvent.BUTTON_PRIMARY or MotionEvent.BUTTON_SECONDARY, chordDown[0].buttonState)
-
-        val chordUp = sm.planButton(MotionEvent.BUTTON_PRIMARY, pressed = false, x = 580f, y = 340f, nowMs = 220L)
-        assertEquals(listOf(MotionEvent.ACTION_BUTTON_RELEASE), chordUp.map { it.action })
-        assertEquals(MotionEvent.BUTTON_SECONDARY, chordUp[0].buttonState)
-
-        // 4. Scroll stays on dedicated pointerId = 3 and preserves active buttonState
-        val scroll = sm.planScroll(580f, 340f, 1f, nowMs = 230L)
-        assertEquals(MotionEvent.ACTION_SCROLL, scroll?.action)
-        assertEquals(McCursorProtocol.MC_POINTER_ID, scroll?.pointerId)
-        assertEquals(MotionEvent.BUTTON_SECONDARY, scroll?.buttonState)
-
-        // 5. Reset releases held buttons cleanly and emits HOVER_EXIT
-        val reset = sm.planReset(nowMs = 250L)
-        assertTrue(reset.any { it.action == MotionEvent.ACTION_BUTTON_RELEASE && it.actionButton == MotionEvent.BUTTON_SECONDARY })
-        assertTrue(reset.any { it.action == MotionEvent.ACTION_UP })
-        assertEquals(MotionEvent.ACTION_HOVER_EXIT, reset.last().action)
-        assertEquals(0, sm.activeButtons)
-        assertFalse(sm.hoverEntered)
-
-        // Verify strictly monotonic timestamps across all emitted events
-        val allEvents = hover + down + drag + up + rmbDown + chordDown + chordUp + listOfNotNull(scroll) + reset
-        assertTrue(allEvents.all { it.pointerId == McCursorProtocol.MC_POINTER_ID })
-        assertTrue(allEvents.all { it.source == InputDevice.SOURCE_MOUSE && it.toolType == MotionEvent.TOOL_TYPE_MOUSE })
-        for (i in 1 until allEvents.size) {
-            assertTrue("Non-monotonic eventTime at $i", allEvents[i].eventTime > allEvents[i - 1].eventTime)
-        }
-    }
-
-    @Test
-    fun mcGestureClassifierSupportsTapLeftTwoFingerRightAndLongPressDrag() {
-        val gc = McGestureClassifier()
-
-        // 1-finger quick tap -> LEFT_CLICK_TAP (BUTTON_PRIMARY)
-        gc.onFirstFingerDown()
-        assertEquals(
-            McGestureClassifier.UpOutcome.LEFT_CLICK_TAP,
-            gc.onFinalUpOrCancel(isCleanUp = true, elapsedMs = 45L)
-        )
-
-        // 2-finger tap within window -> RIGHT_CLICK_TAP (BUTTON_SECONDARY)
-        gc.onFirstFingerDown()
-        assertTrue(gc.onPointerDown(pointerCount = 2))
-        assertTrue(gc.shouldIgnorePointerUp())
-        assertEquals(
-            McGestureClassifier.UpOutcome.RIGHT_CLICK_TAP,
-            gc.onFinalUpOrCancel(isCleanUp = true, elapsedMs = 110L)
-        )
-
-        // 1-finger drag past slop -> hover move, zero click on lift
-        gc.onFirstFingerDown()
-        assertTrue(gc.onExceededTapSlop())
-        assertTrue(gc.isHoverDragging)
-        assertFalse(gc.onLongPressTimeout())
-        assertEquals(
-            McGestureClassifier.UpOutcome.NONE,
-            gc.onFinalUpOrCancel(isCleanUp = true, elapsedMs = 200L)
-        )
-
-        // 1-finger long-press hold -> Left-Click drag hold, released on lift
-        gc.onFirstFingerDown()
-        assertTrue(gc.onLongPressTimeout())
-        assertTrue(gc.isLeftDragHolding)
-        assertEquals(
-            McGestureClassifier.UpOutcome.RELEASE_LEFT_DRAG,
-            gc.onFinalUpOrCancel(isCleanUp = true, elapsedMs = 600L)
-        )
-
-        // ACTION_CANCEL never fires a click
-        gc.onFirstFingerDown()
-        assertEquals(
-            McGestureClassifier.UpOutcome.NONE,
-            gc.onFinalUpOrCancel(isCleanUp = false, elapsedMs = 20L)
-        )
     }
 
     @Test
@@ -874,138 +712,41 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun mouseButtonStateTrackerDetectsBitmaskChangesDuringMovesAndBackKey() {
-        val tracker = MouseButtonStateTracker()
-        val changes = mutableListOf<Pair<Int, Boolean>>()
+    fun rawMouseDaemonHandlesHexPrefixesNegativeDeltasAndBtnMouse() {
+        assertEquals(-1, RawMouseDaemon.parseSignedHexInt32("0xffffffff"))
+        assertEquals(-12, RawMouseDaemon.parseSignedHexInt32("-12"))
+        assertEquals(null, RawMouseDaemon.parseSignedHexInt32(""))
+        assertEquals(null, RawMouseDaemon.parseSignedHexInt32("0x"))
 
-        // Press LMB reported solely via buttonState bitmask on ACTION_MOVE/HOVER_MOVE
-        assertTrue(tracker.update(MotionEvent.BUTTON_PRIMARY) { btn, down -> changes.add(btn to down) })
-        assertTrue(tracker.isPressed(MotionEvent.BUTTON_PRIMARY))
-        assertFalse(tracker.isPressed(MotionEvent.BUTTON_SECONDARY))
-
-        // Holding LMB while pressing RMB emits ONLY RMB press
-        assertTrue(
-            tracker.update(MotionEvent.BUTTON_PRIMARY or MotionEvent.BUTTON_SECONDARY) { btn, down ->
-                changes.add(btn to down)
-            }
-        )
-        // Releasing LMB while keeping RMB held emits ONLY LMB release
-        assertTrue(tracker.update(MotionEvent.BUTTON_SECONDARY) { btn, down -> changes.add(btn to down) })
-        assertFalse(tracker.isPressed(MotionEvent.BUTTON_PRIMARY))
-        assertTrue(tracker.isPressed(MotionEvent.BUTTON_SECONDARY))
-
-        // Releasing all clears remaining RMB
-        tracker.releaseAll { btn, down -> changes.add(btn to down) }
-        assertEquals(0, tracker.currentMask())
-
-        assertEquals(
-            listOf(
-                MotionEvent.BUTTON_PRIMARY to true,
-                MotionEvent.BUTTON_SECONDARY to true,
-                MotionEvent.BUTTON_PRIMARY to false,
-                MotionEvent.BUTTON_SECONDARY to false
-            ),
-            changes
-        )
-
-        // Mouse KEYCODE_BACK interception matches SOURCE_MOUSE and SOURCE_MOUSE_RELATIVE only
-        assertTrue(MouseButtonProtocol.isMouseBackKey(KeyEvent.KEYCODE_BACK, InputDevice.SOURCE_MOUSE))
-        assertTrue(MouseButtonProtocol.isMouseBackKey(KeyEvent.KEYCODE_BACK, InputDevice.SOURCE_MOUSE_RELATIVE))
-        assertFalse(MouseButtonProtocol.isMouseBackKey(KeyEvent.KEYCODE_BACK, InputDevice.SOURCE_KEYBOARD))
-        assertFalse(MouseButtonProtocol.isMouseBackKey(KeyEvent.KEYCODE_SPACE, InputDevice.SOURCE_MOUSE))
-
-        // Minimum 40ms hold calculation
-        assertEquals(40L, MouseButtonProtocol.MIN_MAPPED_MOUSE_HOLD_MS)
-        assertEquals(25L, MouseButtonProtocol.computeRemainingHoldDelayMs(1000L, 1015L))
-        assertEquals(0L, MouseButtonProtocol.computeRemainingHoldDelayMs(1000L, 1040L))
-        assertEquals(0L, MouseButtonProtocol.computeRemainingHoldDelayMs(1000L, 1100L))
-    }
-
-    @Test
-    fun virtualPointerTableSupportsConcurrentWasdAndMappedLmbRmbWithRobloxSize() {
-        assertEquals(0.1f, VirtualPointerTable.ACTIVE_TOUCH_SIZE, 0.0001f)
-        assertEquals(1.0f, VirtualPointerTable.ACTIVE_TOUCH_PRESSURE, 0.0001f)
-
-        val table = VirtualPointerTable()
-        val wasdDown = table.down(KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID, 220f, 600f, 100L)!!
-        assertEquals(MotionEvent.ACTION_DOWN, wasdDown.action)
-        assertEquals(1, wasdDown.pointerCount)
-
-        // Mapped LMB pressed while WASD is held -> ACTION_POINTER_DOWN at index 1
-        val lmbDown = table.down(KeyEventMetadata.MAPPED_LMB_POINTER_ID, 1500f, 700f, 110L)!!
-        assertEquals(MotionEvent.ACTION_POINTER_DOWN, lmbDown.action and MotionEvent.ACTION_MASK)
-        assertEquals(1, lmbDown.action shr MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-        assertEquals(2, lmbDown.pointerCount)
-
-        // Mapped RMB pressed while WASD + LMB are held -> ACTION_POINTER_DOWN at index 2
-        val rmbDown = table.down(KeyEventMetadata.MAPPED_RMB_POINTER_ID, 1650f, 550f, 120L)!!
-        assertEquals(MotionEvent.ACTION_POINTER_DOWN, rmbDown.action and MotionEvent.ACTION_MASK)
-        assertEquals(2, rmbDown.action shr MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-        assertEquals(3, rmbDown.pointerCount)
-
-        // Camera Cursor (20) + Virtual Cursor (21) compose cleanly while WASD + LMB are active
-        val camDown = table.down(KeyEventMetadata.POINTER_ID_CAMERA, 1300f, 380f, 125L)!!
-        assertEquals(MotionEvent.ACTION_POINTER_DOWN, camDown.action and MotionEvent.ACTION_MASK)
-        assertEquals(4, camDown.pointerCount)
-
-        val mcDown = table.down(KeyEventMetadata.POINTER_ID_VIRTUAL_CURSOR, 800f, 450f, 130L)!!
-        assertEquals(MotionEvent.ACTION_POINTER_DOWN, mcDown.action and MotionEvent.ACTION_MASK)
-        assertEquals(5, mcDown.pointerCount)
-
-        // Releasing LMB lifts ONLY pointer index 1 via ACTION_POINTER_UP
-        val lmbUp = table.up(KeyEventMetadata.MAPPED_LMB_POINTER_ID, 1500f, 700f, 160L)!!
-        assertEquals(MotionEvent.ACTION_POINTER_UP, lmbUp.action and MotionEvent.ACTION_MASK)
-        assertEquals(1, lmbUp.action shr MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-        assertEquals(5, lmbUp.pointerCount)
-        assertEquals(4, table.activeCount())
-
-        // Flush all releases remaining pointers including 20 & 21 cleanly down to ACTION_UP
-        val flush = table.flushAll(170L)
-        assertEquals(4, flush.size)
-        assertEquals(MotionEvent.ACTION_UP, flush.last().action)
-        assertEquals(0, table.activeCount())
-    }
-
-    @Test
-    fun shizukuMouseReaderParsesGeteventRelativeAndButtonLines() {
-        assertEquals(-1, ShizukuMouseReader.parseSignedHexInt32("ffffffff"))
-        assertEquals(-5, ShizukuMouseReader.parseSignedHexInt32("fffffffb"))
-        assertEquals(12, ShizukuMouseReader.parseSignedHexInt32("0000000c"))
-
-        val parser = ShizukuMouseReader.GeteventLineParser()
+        val parser = RawMouseDaemon.LineParser()
+        val rawLogs = mutableListOf<String>()
         val moves = mutableListOf<Pair<Int, Int>>()
         val buttons = mutableListOf<Pair<Int, Boolean>>()
-        var firstEventCalls = 0
 
         val sampleLines = listOf(
-            "/dev/input/event4: EV_REL       REL_X                fffffffd            ",
-            "/dev/input/event4: EV_REL       REL_X                ffffffff            ",
-            "/dev/input/event4: EV_REL       REL_Y                00000007            ",
-            "/dev/input/event4: EV_SYN       SYN_REPORT           00000000            ",
-            "/dev/input/event4: EV_KEY       BTN_LEFT             DOWN                ",
-            "/dev/input/event4: EV_SYN       SYN_REPORT           00000000            ",
-            "/dev/input/event4: EV_KEY       BTN_LEFT             UP                  ",
-            "/dev/input/event4: EV_KEY       BTN_RIGHT            00000001            ",
-            "/dev/input/event4: EV_KEY       BTN_RIGHT            00000000            "
+            "/dev/input/event4: EV_KEY       BTN_MOUSE            00000001",
+            "/dev/input/event4: EV_REL       REL_X                0000000a",
+            "/dev/input/event4: EV_REL       REL_Y                fffffff6",
+            "/dev/input/event4: EV_SYN       SYN_REPORT           00000000",
+            "/dev/input/event4: EV_KEY       BTN_MOUSE            00000000",
+            "/dev/input/event4: EV_SYN       SYN_REPORT           00000000"
         )
 
         for (line in sampleLines) {
             parser.feedLine(
                 line = line,
-                onFirstEvent = { firstEventCalls++ },
+                onRawSample = { rawLogs.add(it) },
                 onMove = { dx, dy -> moves.add(dx to dy) },
                 onButton = { btn, down -> buttons.add(btn to down) }
             )
         }
 
-        assertEquals(1, firstEventCalls)
-        assertEquals(listOf(-4 to 7), moves)
+        assertEquals(3, rawLogs.size)
+        assertEquals(listOf(10 to -10), moves)
         assertEquals(
             listOf(
                 MotionEvent.BUTTON_PRIMARY to true,
-                MotionEvent.BUTTON_PRIMARY to false,
-                MotionEvent.BUTTON_SECONDARY to true,
-                MotionEvent.BUTTON_SECONDARY to false
+                MotionEvent.BUTTON_PRIMARY to false
             ),
             buttons
         )

@@ -4,8 +4,10 @@ import android.content.Context
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.test.core.app.ApplicationProvider
 import com.example.input.KeyEventMetadata
+import com.example.input.UnifiedPointerTable
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -86,5 +88,81 @@ class ExampleRobolectricTest {
         val parsed = com.example.data.ProfileJsonSerializer.fromJson(json).getOrThrow()
         assertEquals(com.example.model.JoystickShape.SQUARE, parsed.controls.first { it.id == "sq" }.joystickShape)
         assertEquals(com.example.model.JoystickShape.ROUND, parsed.controls.first { it.id == "rd" }.joystickShape)
+    }
+
+    @Test
+    fun `unified pointer table rejects invalid ids and composes multi-touch`() {
+        val table = UnifiedPointerTable()
+        assertEquals(null, table.down(-1, 100f, 100f, 1_000L))
+        assertEquals(null, table.down(17, 200f, 200f, 1_001L))
+        assertEquals(0, table.activeCount())
+
+        val camDown = table.down(UnifiedPointerTable.POINTER_ID_CAMERA, 900f, 360f, 1_000L)!!
+        assertEquals(MotionEvent.ACTION_DOWN, camDown.action)
+        assertEquals(1, camDown.pointerCount)
+        assertEquals(InputDevice.SOURCE_TOUCHSCREEN, camDown.source)
+        assertEquals(0, camDown.buttonState)
+        assertEquals(1_000L, camDown.downTime)
+
+        val vtDown = table.down(KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID, 420f, 240f, 1_005L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_DOWN, vtDown.action and MotionEvent.ACTION_MASK)
+        assertEquals(2, vtDown.pointerCount)
+        assertTrue(vtDown.eventTime >= 1_005L)
+
+        val camMove = table.move(UnifiedPointerTable.POINTER_ID_CAMERA, 920f, 375f, 1_010L)!!
+        assertEquals(MotionEvent.ACTION_MOVE, camMove.action)
+        assertEquals(2, camMove.pointerCount)
+
+        val camUp = table.up(UnifiedPointerTable.POINTER_ID_CAMERA, 920f, 375f, 1_015L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_UP, camUp.action and MotionEvent.ACTION_MASK)
+        assertEquals(1, table.activeCount())
+
+        val vtUp = table.up(KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID, 420f, 240f, 1_020L)!!
+        assertEquals(MotionEvent.ACTION_UP, vtUp.action)
+        assertEquals(0, table.activeCount())
+
+        table.down(0, 100f, 100f, 1_030L)
+        table.down(UnifiedPointerTable.POINTER_ID_CURSOR, 500f, 300f, 1_035L)
+        val flush = table.releaseAll(1_050L)
+        assertEquals(2, flush.size)
+        assertEquals(MotionEvent.ACTION_UP, flush.last().action)
+        assertEquals(0, table.activeCount())
+    }
+
+    @Test
+    fun `unified pointer table supports concurrent wasd mapped buttons and cursors`() {
+        val table = UnifiedPointerTable()
+        val wasdDown = table.down(KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID, 220f, 600f, 100L)!!
+        assertEquals(MotionEvent.ACTION_DOWN, wasdDown.action)
+        assertEquals(1, wasdDown.pointerCount)
+
+        val lmbDown = table.down(KeyEventMetadata.MAPPED_LMB_POINTER_ID, 1500f, 700f, 110L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_DOWN, lmbDown.action and MotionEvent.ACTION_MASK)
+        assertEquals(1, lmbDown.action shr MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        assertEquals(2, lmbDown.pointerCount)
+
+        val rmbDown = table.down(KeyEventMetadata.MAPPED_RMB_POINTER_ID, 1650f, 550f, 120L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_DOWN, rmbDown.action and MotionEvent.ACTION_MASK)
+        assertEquals(2, rmbDown.action shr MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        assertEquals(3, rmbDown.pointerCount)
+
+        val camDown = table.down(KeyEventMetadata.POINTER_ID_CAMERA, 1300f, 380f, 125L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_DOWN, camDown.action and MotionEvent.ACTION_MASK)
+        assertEquals(4, camDown.pointerCount)
+
+        val mcDown = table.down(KeyEventMetadata.POINTER_ID_CURSOR, 800f, 450f, 130L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_DOWN, mcDown.action and MotionEvent.ACTION_MASK)
+        assertEquals(5, mcDown.pointerCount)
+
+        val lmbUp = table.up(KeyEventMetadata.MAPPED_LMB_POINTER_ID, 1500f, 700f, 160L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_UP, lmbUp.action and MotionEvent.ACTION_MASK)
+        assertEquals(1, lmbUp.action shr MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        assertEquals(5, lmbUp.pointerCount)
+        assertEquals(4, table.activeCount())
+
+        val flush = table.releaseAll(170L)
+        assertEquals(4, flush.size)
+        assertEquals(MotionEvent.ACTION_UP, flush.last().action)
+        assertEquals(0, table.activeCount())
     }
 }

@@ -562,11 +562,9 @@ fun OverlayHudCanvas(
                                                         val dy = rawDy * effectiveSens * s.sensitivityYMultiplier
                                                         cursorX = (cursorX + dx).coerceIn(0f, screenWidthPx)
                                                         cursorY = (cursorY + dy).coerceIn(0f, screenHeightPx)
-                                                        inputDispatcher.sendCursorMove(cursorX, cursorY, dx, dy)
                                                     } else if (latestBgLook) {
                                                         val dx = rawDx * s.cameraSensitivity.coerceIn(0.1f, 5.0f) * s.sensitivityXMultiplier
                                                         val dy = rawDy * s.cameraSensitivity.coerceIn(0.1f, 5.0f) * s.sensitivityYMultiplier
-                                                        inputDispatcher.sendCameraLookDelta(dx, dy)
                                                         latestOnLook(dx, dy)
                                                     }
                                                 }

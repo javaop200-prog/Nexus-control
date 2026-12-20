@@ -1,0 +1,296 @@
+package com.example.overlay
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.ImageView
+import kotlin.math.roundToInt
+
+/**
+ * Minimalist, high-FPS virtual mouse cursor overlay for Mode C (M-C).
+ *
+ * - Mounted inside a transparent MATCH_PARENT window with `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE`
+ *   so it NEVER intercepts finger touches, injected touchscreen events, or physical keyboard focus.
+ * - Updates the arrow [ImageView] position strictly on the Main Looper via coalesced `translationX`
+ *   / `translationY` property writes (no WindowManager relayouts per frame).
+ * - Clamps coordinates cleanly within Portrait or Landscape screen bounds.
+ */
+class VirtualCursorOverlay(
+    private val context: Context,
+    private val windowManager: WindowManager
+) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val density = context.resources.displayMetrics.density
+
+    private var containerView: FrameLayout? = null
+    private var cursorImageView: ImageView? = null
+    private var windowParams: WindowManager.LayoutParams? = null
+    private var cursorBitmap: Bitmap? = null
+
+    private var screenWidthPx: Int = 1920
+    private var screenHeightPx: Int = 1080
+    private var cursorSizeDp: Float = 24f
+
+    @Volatile
+    private var pendingX: Float = 960f
+
+    @Volatile
+    private var pendingY: Float = 540f
+
+    @Volatile
+    private var pendingVisible: Boolean = false
+
+    @Volatile
+    private var isDestroyed: Boolean = false
+
+    @Volatile
+    private var postScheduled: Boolean = false
+
+    private val applyFrameRunnable = Runnable {
+        postScheduled = false
+        if (isDestroyed) return@Runnable
+        val container = containerView ?: return@Runnable
+        val img = cursorImageView ?: return@Runnable
+        val targetVis = if (pendingVisible) View.VISIBLE else View.GONE
+        if (container.visibility != targetVis) {
+            container.visibility = targetVis
+        }
+        if (pendingVisible) {
+            val maxX = (screenWidthPx - 1).coerceAtLeast(1).toFloat()
+            val maxY = (screenHeightPx - 1).coerceAtLeast(1).toFloat()
+            img.translationX = pendingX.coerceIn(0f, maxX)
+            img.translationY = pendingY.coerceIn(0f, maxY)
+        }
+    }
+
+    fun attachIfNeeded(screenW: Int, screenH: Int, cursorSizeDp: Float) {
+        if (isDestroyed) return
+        screenWidthPx = screenW.coerceAtLeast(1)
+        screenHeightPx = screenH.coerceAtLeast(1)
+        this.cursorSizeDp = cursorSizeDp.coerceIn(14f, 64f)
+
+        if (containerView != null) {
+            updateSizeInternal(this.cursorSizeDp)
+            return
+        }
+
+        val sizePx = dpToCursorPx(this.cursorSizeDp)
+        val bmp = buildCrispArrowBitmap(sizePx)
+        cursorBitmap = bmp
+
+        val img = ImageView(context).apply {
+            setImageBitmap(bmp)
+            scaleType = ImageView.ScaleType.FIT_XY
+            isFocusable = false
+            isFocusableInTouchMode = false
+            isClickable = false
+            isEnabled = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            layoutParams = FrameLayout.LayoutParams(sizePx, sizePx)
+        }
+
+        val container = FrameLayout(context).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            isFocusable = false
+            isFocusableInTouchMode = false
+            isClickable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            visibility = if (pendingVisible) View.VISIBLE else View.GONE
+            addView(img)
+        }
+
+        val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            },
+            flags,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+
+        val added = runCatching {
+            windowManager.addView(container, params)
+            true
+        }.getOrDefault(false)
+
+        if (added) {
+            containerView = container
+            cursorImageView = img
+            windowParams = params
+            scheduleMainUpdate()
+        } else {
+            cursorBitmap = null
+            bmp.recycle()
+        }
+    }
+
+    fun show(x: Float, y: Float, sizeDp: Float, screenW: Int, screenH: Int) {
+        if (isDestroyed) return
+        screenWidthPx = screenW.coerceAtLeast(1)
+        screenHeightPx = screenH.coerceAtLeast(1)
+        pendingX = x.coerceIn(0f, (screenWidthPx - 1).coerceAtLeast(1).toFloat())
+        pendingY = y.coerceIn(0f, (screenHeightPx - 1).coerceAtLeast(1).toFloat())
+        pendingVisible = true
+        attachIfNeeded(screenWidthPx, screenHeightPx, sizeDp)
+        scheduleMainUpdate()
+    }
+
+    fun hide() {
+        if (isDestroyed) return
+        pendingVisible = false
+        scheduleMainUpdate()
+    }
+
+    fun updatePosition(x: Float, y: Float) {
+        if (isDestroyed) return
+        pendingX = x.coerceIn(0f, (screenWidthPx - 1).coerceAtLeast(1).toFloat())
+        pendingY = y.coerceIn(0f, (screenHeightPx - 1).coerceAtLeast(1).toFloat())
+        scheduleMainUpdate()
+    }
+
+    fun updateSize(sizeDp: Float) {
+        if (isDestroyed) return
+        val clamped = sizeDp.coerceIn(14f, 64f)
+        if (kotlin.math.abs(clamped - cursorSizeDp) < 0.5f) return
+        cursorSizeDp = clamped
+        mainHandler.post {
+            if (!isDestroyed) {
+                updateSizeInternal(clamped)
+            }
+        }
+    }
+
+    fun onScreenDimensionsChanged(screenW: Int, screenH: Int) {
+        if (isDestroyed) return
+        screenWidthPx = screenW.coerceAtLeast(1)
+        screenHeightPx = screenH.coerceAtLeast(1)
+        pendingX = pendingX.coerceIn(0f, (screenWidthPx - 1).coerceAtLeast(1).toFloat())
+        pendingY = pendingY.coerceIn(0f, (screenHeightPx - 1).coerceAtLeast(1).toFloat())
+        scheduleMainUpdate()
+    }
+
+    fun ensureOnTop() {
+        if (isDestroyed) return
+        val container = containerView ?: return
+        val params = windowParams ?: return
+        if (!container.isAttachedToWindow) return
+        runCatching { windowManager.removeViewImmediate(container) }
+            .onFailure { runCatching { windowManager.removeView(container) } }
+        runCatching { windowManager.addView(container, params) }
+    }
+
+    fun destroy() {
+        isDestroyed = true
+        pendingVisible = false
+        mainHandler.removeCallbacks(applyFrameRunnable)
+        postScheduled = false
+        val container = containerView
+        containerView = null
+        cursorImageView = null
+        windowParams = null
+        if (container != null) {
+            runCatching { windowManager.removeViewImmediate(container) }
+                .onFailure { runCatching { windowManager.removeView(container) } }
+        }
+        cursorBitmap?.recycle()
+        cursorBitmap = null
+    }
+
+    private fun scheduleMainUpdate() {
+        if (postScheduled || isDestroyed) return
+        postScheduled = true
+        mainHandler.post(applyFrameRunnable)
+    }
+
+    private fun updateSizeInternal(sizeDp: Float) {
+        val img = cursorImageView ?: return
+        val sizePx = dpToCursorPx(sizeDp)
+        val oldBmp = cursorBitmap
+        val newBmp = buildCrispArrowBitmap(sizePx)
+        cursorBitmap = newBmp
+        img.setImageBitmap(newBmp)
+        val lp = img.layoutParams as? FrameLayout.LayoutParams
+        if (lp != null && (lp.width != sizePx || lp.height != sizePx)) {
+            lp.width = sizePx
+            lp.height = sizePx
+            img.layoutParams = lp
+        }
+        oldBmp?.recycle()
+    }
+
+    private fun dpToCursorPx(sizeDp: Float): Int {
+        return (sizeDp.coerceIn(14f, 64f) * density).roundToInt().coerceAtLeast(24)
+    }
+
+    private fun buildCrispArrowBitmap(sizePx: Int): Bitmap {
+        val w = sizePx.coerceAtLeast(24)
+        val bmp = Bitmap.createBitmap(w, w, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val scale = w / 28f
+
+        val path = Path().apply {
+            moveTo(1.5f * scale, 1.5f * scale)
+            lineTo(1.5f * scale, 22.0f * scale)
+            lineTo(6.8f * scale, 17.0f * scale)
+            lineTo(10.8f * scale, 25.0f * scale)
+            lineTo(14.0f * scale, 23.4f * scale)
+            lineTo(10.0f * scale, 15.5f * scale)
+            lineTo(17.2f * scale, 15.5f * scale)
+            close()
+        }
+
+        val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3.0f * scale
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+            color = Color.argb(120, 0, 0, 0)
+        }
+        val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2.0f * scale
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+            color = Color.BLACK
+        }
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.WHITE
+        }
+
+        canvas.drawPath(path, shadowPaint)
+        canvas.drawPath(path, fillPaint)
+        canvas.drawPath(path, outlinePaint)
+        return bmp
+    }
+}

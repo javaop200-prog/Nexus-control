@@ -21,8 +21,6 @@ import android.view.ViewConfiguration
 import android.widget.FrameLayout
 import com.example.input.InputDispatcher
 import com.example.input.KeyEventMetadata
-import com.example.input.MouseButtonProtocol
-import com.example.input.MouseButtonStateTracker
 import com.example.input.ShizukuStatus
 import com.example.model.CursorMode
 import com.example.model.JoystickShape
@@ -471,7 +469,6 @@ class PlayControlButtonView(
     private var downRawY = 0f
     private var hasEnteredSwipeChain = false
     private var activeSwipeTarget: SwipeableTarget? = null
-    var onPhysicalMouseGenericMotion: ((MotionEvent) -> Boolean)? = null
 
     init {
         isFocusable = false
@@ -623,67 +620,10 @@ class PlayControlButtonView(
         }
     }
 
-    @Volatile
-    var consumeAllRawMouseEvents: Boolean = false
-
-    private var isMouseBackPressed = false
-
-    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            val hasMouseButton = editHelper == null && isPrimaryOrSecondaryMouseButtonEvent(event)
-            return consumeAllRawMouseEvents || handled || hasMouseButton
-        }
-        if (consumeAllRawMouseEvents && isMouseSourceMotionEvent(event) && !isInjectedMouseMotionEvent(event)) {
-            return true
-        }
-        return super.dispatchGenericMotionEvent(event)
-    }
-
-    override fun onHoverEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            val hasMouseButton = editHelper == null && isPrimaryOrSecondaryMouseButtonEvent(event)
-            return consumeAllRawMouseEvents || handled || hasMouseButton
-        }
-        if (consumeAllRawMouseEvents && isMouseSourceMotionEvent(event) && !isInjectedMouseMotionEvent(event)) {
-            return true
-        }
-        return super.onHoverEvent(event)
-    }
-
-    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            val hasMouseButton = editHelper == null && isPrimaryOrSecondaryMouseButtonEvent(event)
-            return consumeAllRawMouseEvents || handled || hasMouseButton
-        }
-        return false
-    }
-
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        if (MouseButtonProtocol.isMouseBackKeyEvent(event)) {
-            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0 && !isMouseBackPressed) {
-                isMouseBackPressed = true
-                inputDispatcher.sendControlAction(MouseKeyCodes.MOUSE_RMB, true, "MouseBackKey")
-            } else if (event.action == android.view.KeyEvent.ACTION_UP && isMouseBackPressed) {
-                isMouseBackPressed = false
-                inputDispatcher.sendControlAction(MouseKeyCodes.MOUSE_RMB, false, "MouseBackKey")
-            }
-            return true
-        }
-        return super.dispatchKeyEvent(event)
-    }
-
     private fun handleIsolatedTouchEvent(event: MotionEvent): Boolean {
-        // Never allow injected SOURCE_MOUSE clicks/hovers, Camera Touch-Drag pointer (id=9),
-        // or injected mapped mouse button pointers (id=11..13) to re-trigger this overlay button.
-        if (isInjectedMouseMotionEvent(event) || isInjectedCameraTouchEvent(event)) {
+        // Never allow UnifiedPointerEngine injected touches to re-trigger this overlay button.
+        if (isInjectedUnifiedPointerEvent(event)) {
             return false
-        }
-        if (isPhysicalMouseMotionEvent(event) && (consumeAllRawMouseEvents || editHelper == null)) {
-            onPhysicalMouseGenericMotion?.invoke(event)
-            return true
         }
 
         if (editHelper != null) {
@@ -1061,50 +1001,13 @@ class PlayJoystickView(
     }
 
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
-    var onPhysicalMouseGenericMotion: ((MotionEvent) -> Boolean)? = null
-    @Volatile
-    var consumeAllRawMouseEvents: Boolean = false
 
     fun hasActiveTouch(): Boolean = activePointerId != MotionEvent.INVALID_POINTER_ID
 
-    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            return consumeAllRawMouseEvents || handled
-        }
-        if (consumeAllRawMouseEvents && isMouseSourceMotionEvent(event) && !isInjectedMouseMotionEvent(event)) {
-            return true
-        }
-        return super.dispatchGenericMotionEvent(event)
-    }
-
-    override fun onHoverEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            return consumeAllRawMouseEvents || handled
-        }
-        if (consumeAllRawMouseEvents && isMouseSourceMotionEvent(event) && !isInjectedMouseMotionEvent(event)) {
-            return true
-        }
-        return super.onHoverEvent(event)
-    }
-
-    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            return consumeAllRawMouseEvents || handled
-        }
-        return false
-    }
-
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (isInjectedMouseMotionEvent(event) || isInjectedCameraTouchEvent(event)) {
+        if (isInjectedUnifiedPointerEvent(event)) {
             return false
-        }
-        if (consumeAllRawMouseEvents && isPhysicalMouseMotionEvent(event)) {
-            onPhysicalMouseGenericMotion?.invoke(event)
-            return true
         }
         if (editHelper != null) {
             val handled = editHelper.onTouch(event)
@@ -1347,41 +1250,8 @@ class PlayDrawerHeaderView(
     }
 
     private var isTouchingDrawer: Boolean = false
-    var onPhysicalMouseGenericMotion: ((MotionEvent) -> Boolean)? = null
-    @Volatile
-    var consumeAllRawMouseEvents: Boolean = false
 
     fun hasActiveTouch(): Boolean = isTouchingDrawer
-
-    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            return consumeAllRawMouseEvents || handled
-        }
-        if (consumeAllRawMouseEvents && isMouseSourceMotionEvent(event) && !isInjectedMouseMotionEvent(event)) {
-            return true
-        }
-        return super.dispatchGenericMotionEvent(event)
-    }
-
-    override fun onHoverEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            return consumeAllRawMouseEvents || handled
-        }
-        if (consumeAllRawMouseEvents && isMouseSourceMotionEvent(event) && !isInjectedMouseMotionEvent(event)) {
-            return true
-        }
-        return super.onHoverEvent(event)
-    }
-
-    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            return consumeAllRawMouseEvents || handled
-        }
-        return false
-    }
 
     override fun onDetachedFromWindow() {
         isTouchingDrawer = false
@@ -1391,12 +1261,8 @@ class PlayDrawerHeaderView(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (isInjectedMouseMotionEvent(event) || isInjectedCameraTouchEvent(event)) {
+        if (isInjectedUnifiedPointerEvent(event)) {
             return false
-        }
-        if (consumeAllRawMouseEvents && isPhysicalMouseMotionEvent(event)) {
-            onPhysicalMouseGenericMotion?.invoke(event)
-            return true
         }
         if (editHelper != null) {
             val handled = editHelper.onTouch(event)
@@ -1616,39 +1482,6 @@ class PlayToggleBallView(
         canvas.drawCircle(cachedDotX, cachedDotY, dotRadius, statusDotPaint)
     }
 
-    var onPhysicalMouseGenericMotion: ((MotionEvent) -> Boolean)? = null
-    @Volatile
-    var consumeAllRawMouseEvents: Boolean = false
-
-    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            return consumeAllRawMouseEvents || handled
-        }
-        if (consumeAllRawMouseEvents && isMouseSourceMotionEvent(event) && !isInjectedMouseMotionEvent(event)) {
-            return true
-        }
-        return super.dispatchGenericMotionEvent(event)
-    }
-
-    override fun onHoverEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            return consumeAllRawMouseEvents || handled
-        }
-        if (consumeAllRawMouseEvents && isMouseSourceMotionEvent(event) && !isInjectedMouseMotionEvent(event)) {
-            return true
-        }
-        return super.onHoverEvent(event)
-    }
-
-    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            return consumeAllRawMouseEvents || handled
-        }
-        return false
-    }
 
     override fun performClick(): Boolean {
         super.performClick()
@@ -1686,12 +1519,8 @@ class PlayToggleBallView(
     }
 
     private fun handleBallTouch(event: MotionEvent): Boolean {
-        if (isInjectedMouseMotionEvent(event) || isInjectedCameraTouchEvent(event)) {
+        if (isInjectedUnifiedPointerEvent(event)) {
             return false
-        }
-        if (consumeAllRawMouseEvents && isPhysicalMouseMotionEvent(event)) {
-            onPhysicalMouseGenericMotion?.invoke(event)
-            return true
         }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -1797,545 +1626,6 @@ class PlayToggleBallView(
     }
 }
 
-/**
- * Zero-overdraw, full-screen transparent touch-to-mouse surface attached strictly BELOW all
- * overlay control windows, floating toggle ball, and cursor mode button whenever Virtual Cursor is ON.
- *
- * - Samples full Android MotionEvent touch history (120–240Hz) with exact timestamps.
- * - Filters digitizer spikes & micro-jitter and applies dynamic touch acceleration via
- *   [CameraMotionProcessor] so slow drags feel precise and fast swipes accelerate naturally.
- * - Syncs output emission strictly to display VSYNC via [Choreographer] (only while actively
- *   touched — zero idle CPU usage) for silky-smooth, lag-free camera panning & cursor motion.
- * - Handles multi-touch pointer IDs independently so one finger can pan the camera while another
- *   finger presses LB, RB, WASD, or macros simultaneously without jumps or freezes.
- */
-
-@SuppressLint("ViewConstructor")
-class FullScreenVirtualMouseSurfaceView(
-    context: Context,
-    private val onMoveCursorDelta: (dxPx: Float, dyPx: Float) -> Unit,
-    private val onDragFinished: (wasMoved: Boolean) -> Unit,
-    private val onDragStarted: () -> Unit = {},
-    private val onSingleTapClick: () -> Unit = {},
-    private val onRightClickTap: () -> Unit = onSingleTapClick,
-    private val onRightClickHoldChanged: (pressed: Boolean) -> Unit = {},
-    private val onRightClickDragDelta: (dxPx: Float, dyPx: Float) -> Unit = { _, _ -> },
-    private val onLeftClickHoldChanged: (pressed: Boolean) -> Unit = {},
-    private val onPhysicalMouseScroll: (vScroll: Float) -> Unit = {},
-    private val onPhysicalMouseButton: (buttonMask: Int, pressed: Boolean) -> Unit = { _, _ -> },
-    private val onHoverCursorDelta: (dxPx: Float, dyPx: Float) -> Unit = { _, _ -> }
-) : View(context) {
-
-    @Volatile
-    var isFingerDown: Boolean = false
-        private set
-
-    @Volatile
-    var consumeAllRawMouseEvents: Boolean = false
-
-    @Volatile
-    var accelerationEnabled: Boolean = true
-
-    @Volatile
-    var accelerationStrength: Float = 1.0f
-
-    @Volatile
-    var cameraSmoothing: Float = 0.45f
-
-    private val density = resources.displayMetrics.density
-    private val tapSlopPx = maxOf(
-        ViewConfiguration.get(context).scaledTouchSlop.toFloat(),
-        8f * density
-    )
-
-    private val motionProcessor = CameraMotionProcessor(density)
-    private val physicalMouseReader = PhysicalMouseDeltaReader()
-    private val choreographer: Choreographer = Choreographer.getInstance()
-    private val frameDeltaBuf = FloatArray(2)
-    private var vsyncRunning = false
-
-    private var activePointerId = MotionEvent.INVALID_POINTER_ID
-    private val mouseButtonTracker = MouseButtonStateTracker()
-    private var downX = 0f
-    private var downY = 0f
-    private var downUptimeMs = 0L
-    private var lastX = 0f
-    private var lastY = 0f
-    private var lastSampleTimeMs = 0L
-    private var hasMoved = false
-    private var exceededTapSlop = false
-    private var startedDrag = false
-    private var pointerCaptureEnabled = false
-    private var lastCapturedSampleTimeMs = 0L
-
-    private val vsyncCallback = object : Choreographer.FrameCallback {
-        override fun doFrame(frameTimeNanos: Long) {
-            if (!vsyncRunning) return
-            if (motionProcessor.consumeFrameDelta(frameDeltaBuf)) {
-                hasMoved = true
-                onMoveCursorDelta(frameDeltaBuf[0], frameDeltaBuf[1])
-            }
-            if (isFingerDown || mouseButtonTracker.currentMask() != 0 || motionProcessor.hasPendingMotion()) {
-                choreographer.postFrameCallback(this)
-            } else {
-                vsyncRunning = false
-            }
-        }
-    }
-
-    init {
-        isFocusable = false
-        isFocusableInTouchMode = false
-        setBackgroundColor(Color.TRANSPARENT)
-        setWillNotDraw(true)
-        setOnTouchListener { _, event -> handleSurfaceTouch(event) }
-    }
-
-    override fun onDetachedFromWindow() {
-        stopVsyncLoop()
-        lastCapturedSampleTimeMs = 0L
-        motionProcessor.reset()
-        physicalMouseReader.reset()
-        mouseButtonTracker.releaseAll { btn, pressed -> onPhysicalMouseButton(btn, pressed) }
-        super.onDetachedFromWindow()
-    }
-
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        val isMouseBack = (event.keyCode == KeyEvent.KEYCODE_BACK && event.isFromSource(InputDevice.SOURCE_MOUSE)) ||
-            MouseButtonProtocol.isMouseBackKeyEvent(event)
-        if (isMouseBack) {
-            when (event.action) {
-                android.view.KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) {
-                    mouseButtonTracker.setButton(MotionEvent.BUTTON_SECONDARY, true) { btn, pressed ->
-                        onPhysicalMouseButton(btn, pressed)
-                    }
-                }
-                android.view.KeyEvent.ACTION_UP -> {
-                    mouseButtonTracker.setButton(MotionEvent.BUTTON_SECONDARY, false) { btn, pressed ->
-                        onPhysicalMouseButton(btn, pressed)
-                    }
-                }
-            }
-            return true
-        }
-        return super.dispatchKeyEvent(event)
-    }
-
-    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = handlePhysicalMouseEvent(event)
-            return consumeAllRawMouseEvents || handled
-        }
-        return super.dispatchTouchEvent(event)
-    }
-
-    override fun onCapturedPointerEvent(event: MotionEvent): Boolean {
-        when (event.actionMasked) {
-            MotionEvent.ACTION_SCROLL -> {
-                val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-                if (vScroll.isFinite() && vScroll != 0f) {
-                    onPhysicalMouseScroll(vScroll)
-                }
-                return true
-            }
-            MotionEvent.ACTION_CANCEL -> {
-                mouseButtonTracker.releaseAll { btn, pressed ->
-                    onPhysicalMouseButton(btn, pressed)
-                }
-                lastCapturedSampleTimeMs = 0L
-                physicalMouseReader.reset()
-                return true
-            }
-            MotionEvent.ACTION_BUTTON_PRESS -> {
-                val trackerChanged = mouseButtonTracker.update(event.buttonState) { btn, pressed ->
-                    onPhysicalMouseButton(btn, pressed)
-                }
-                val actionBtn = event.actionButton
-                if (!trackerChanged && actionBtn != 0) {
-                    mouseButtonTracker.setButton(actionBtn, true) { btn, pressed ->
-                        onPhysicalMouseButton(btn, pressed)
-                    }
-                }
-                return true
-            }
-            MotionEvent.ACTION_BUTTON_RELEASE -> {
-                val trackerChanged = mouseButtonTracker.update(event.buttonState) { btn, pressed ->
-                    onPhysicalMouseButton(btn, pressed)
-                }
-                val actionBtn = event.actionButton
-                if (!trackerChanged && actionBtn != 0) {
-                    mouseButtonTracker.setButton(actionBtn, false) { btn, pressed ->
-                        onPhysicalMouseButton(btn, pressed)
-                    }
-                }
-                return true
-            }
-        }
-
-        mouseButtonTracker.update(event.buttonState) { btn, pressed ->
-            onPhysicalMouseButton(btn, pressed)
-        }
-
-        var moved = false
-        for (h in 0 until event.historySize) {
-            val hRelX = event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, 0, h)
-            val hRelY = event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_Y, 0, h)
-            val hAxisX = event.getHistoricalAxisValue(MotionEvent.AXIS_X, 0, h)
-            val hAxisY = event.getHistoricalAxisValue(MotionEvent.AXIS_Y, 0, h)
-            val hdx = when {
-                hRelX.isFinite() && hRelX != 0f -> hRelX
-                hAxisX.isFinite() && hAxisX != 0f -> hAxisX
-                else -> event.getHistoricalX(0, h).takeIf { it.isFinite() } ?: 0f
-            }
-            val hdy = when {
-                hRelY.isFinite() && hRelY != 0f -> hRelY
-                hAxisY.isFinite() && hAxisY != 0f -> hAxisY
-                else -> event.getHistoricalY(0, h).takeIf { it.isFinite() } ?: 0f
-            }
-            val hTime = event.getHistoricalEventTime(h)
-            val dtMs = if (lastCapturedSampleTimeMs > 0L) (hTime - lastCapturedSampleTimeMs).coerceAtLeast(1L).toFloat() else 8f
-            lastCapturedSampleTimeMs = hTime
-            if (hdx != 0f || hdy != 0f) {
-                motionProcessor.pushSample(
-                    rawDxPx = hdx,
-                    rawDyPx = hdy,
-                    dtMs = dtMs,
-                    isVisibleCursorMode = false,
-                    accelerationEnabled = accelerationEnabled,
-                    accelerationStrength = accelerationStrength,
-                    smoothingAmount = cameraSmoothing,
-                    isPhysicalMouse = true
-                )
-                moved = true
-            }
-        }
-
-        val relX = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
-        val relY = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
-        val axisX = event.getAxisValue(MotionEvent.AXIS_X)
-        val axisY = event.getAxisValue(MotionEvent.AXIS_Y)
-        val dx = when {
-            relX.isFinite() && relX != 0f -> relX
-            axisX.isFinite() && axisX != 0f -> axisX
-            else -> event.x.takeIf { it.isFinite() } ?: 0f
-        }
-        val dy = when {
-            relY.isFinite() && relY != 0f -> relY
-            axisY.isFinite() && axisY != 0f -> axisY
-            else -> event.y.takeIf { it.isFinite() } ?: 0f
-        }
-        val curTime = event.eventTime
-        val dtMs = if (lastCapturedSampleTimeMs > 0L) (curTime - lastCapturedSampleTimeMs).coerceAtLeast(1L).toFloat() else 8f
-        lastCapturedSampleTimeMs = curTime
-        if (dx != 0f || dy != 0f) {
-            motionProcessor.pushSample(
-                rawDxPx = dx,
-                rawDyPx = dy,
-                dtMs = dtMs,
-                isVisibleCursorMode = false,
-                accelerationEnabled = accelerationEnabled,
-                accelerationStrength = accelerationStrength,
-                smoothingAmount = cameraSmoothing,
-                isPhysicalMouse = true
-            )
-            moved = true
-        }
-        if (moved) {
-            startVsyncLoopIfNeeded()
-        }
-        return true
-    }
-
-    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = handlePhysicalMouseEvent(event)
-            return consumeAllRawMouseEvents || handled
-        }
-        if (consumeAllRawMouseEvents && isMouseSourceMotionEvent(event) && !isInjectedMouseMotionEvent(event)) {
-            return true
-        }
-        return super.dispatchGenericMotionEvent(event)
-    }
-
-    override fun onHoverEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = handlePhysicalMouseEvent(event)
-            return consumeAllRawMouseEvents || handled
-        }
-        if (consumeAllRawMouseEvents && isMouseSourceMotionEvent(event) && !isInjectedMouseMotionEvent(event)) {
-            return true
-        }
-        return super.onHoverEvent(event)
-    }
-
-    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = handlePhysicalMouseEvent(event)
-            return consumeAllRawMouseEvents || handled
-        }
-        if (consumeAllRawMouseEvents && isMouseSourceMotionEvent(event) && !isInjectedMouseMotionEvent(event)) {
-            return true
-        }
-        // Never intercept or consume Nexus Control's own injected SOURCE_MOUSE events
-        return false
-    }
-
-    fun handlePhysicalMouseEvent(event: MotionEvent): Boolean {
-        if (!isPhysicalMouseMotionEvent(event)) return false
-
-        when (event.actionMasked) {
-            MotionEvent.ACTION_SCROLL -> {
-                val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-                if (vScroll.isFinite() && vScroll != 0f) {
-                    onPhysicalMouseScroll(vScroll)
-                }
-                return true
-            }
-            MotionEvent.ACTION_CANCEL -> {
-                mouseButtonTracker.releaseAll { btn, pressed ->
-                    onPhysicalMouseButton(btn, pressed)
-                }
-            }
-            MotionEvent.ACTION_BUTTON_PRESS -> {
-                val trackerChanged = mouseButtonTracker.update(event.buttonState) { btn, pressed ->
-                    onPhysicalMouseButton(btn, pressed)
-                }
-                val actionBtn = event.actionButton
-                if (!trackerChanged && actionBtn != 0) {
-                    mouseButtonTracker.setButton(actionBtn, true) { btn, pressed ->
-                        onPhysicalMouseButton(btn, pressed)
-                    }
-                }
-            }
-            MotionEvent.ACTION_BUTTON_RELEASE -> {
-                val trackerChanged = mouseButtonTracker.update(event.buttonState) { btn, pressed ->
-                    onPhysicalMouseButton(btn, pressed)
-                }
-                val actionBtn = event.actionButton
-                if (!trackerChanged && actionBtn != 0) {
-                    mouseButtonTracker.setButton(actionBtn, false) { btn, pressed ->
-                        onPhysicalMouseButton(btn, pressed)
-                    }
-                }
-            }
-            MotionEvent.ACTION_DOWN,
-            MotionEvent.ACTION_UP,
-            MotionEvent.ACTION_MOVE,
-            MotionEvent.ACTION_HOVER_ENTER,
-            MotionEvent.ACTION_HOVER_MOVE,
-            MotionEvent.ACTION_HOVER_EXIT -> {
-                mouseButtonTracker.update(event.buttonState) { btn, pressed ->
-                    onPhysicalMouseButton(btn, pressed)
-                }
-            }
-        }
-
-        val moved = physicalMouseReader.feedEvent(
-            event = event,
-            processor = motionProcessor,
-            isVisibleCursorMode = false,
-            accelerationEnabled = accelerationEnabled,
-            accelerationStrength = accelerationStrength,
-            smoothingAmount = cameraSmoothing
-        )
-        if (moved) {
-            startVsyncLoopIfNeeded()
-        }
-        return true
-    }
-
-    private fun startVsyncLoopIfNeeded() {
-        if (!vsyncRunning) {
-            vsyncRunning = true
-            choreographer.postFrameCallback(vsyncCallback)
-        }
-    }
-
-    private fun stopVsyncLoop() {
-        if (vsyncRunning) {
-            vsyncRunning = false
-            choreographer.removeFrameCallback(vsyncCallback)
-        }
-    }
-
-    private fun handleSurfaceTouch(event: MotionEvent): Boolean {
-        if (isInjectedMouseMotionEvent(event) || isInjectedCameraTouchEvent(event)) {
-            return false
-        }
-        if (isPhysicalMouseMotionEvent(event)) {
-            return handlePhysicalMouseEvent(event)
-        }
-
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                isFingerDown = true
-                activePointerId = event.getPointerId(0)
-                downX = event.getX(0)
-                downY = event.getY(0)
-                downUptimeMs = SystemClock.uptimeMillis()
-                lastX = downX
-                lastY = downY
-                lastSampleTimeMs = event.eventTime
-                hasMoved = false
-                exceededTapSlop = false
-                motionProcessor.reset()
-                // Mode A (Native Mouse / Minecraft): UNTOUCHED
-                startedDrag = true
-                onDragStarted()
-                startVsyncLoopIfNeeded()
-                return true
-            }
-
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                isFingerDown = true
-                // Keep activePointerId locked on the primary finger without resetting or stuttering
-                if (activePointerId == MotionEvent.INVALID_POINTER_ID) {
-                    val idx = event.actionIndex
-                    activePointerId = event.getPointerId(idx)
-                    lastX = event.getX(idx)
-                    lastY = event.getY(idx)
-                    lastSampleTimeMs = event.eventTime
-                    motionProcessor.reset()
-                    startVsyncLoopIfNeeded()
-                }
-                return true
-            }
-
-            MotionEvent.ACTION_MOVE -> {
-                var pIdx = event.findPointerIndex(activePointerId)
-                if (pIdx < 0) {
-                    if (event.pointerCount <= 0) return true
-                    // Resilient recovery: re-acquire remaining finger without jumping or locking
-                    pIdx = 0
-                    activePointerId = event.getPointerId(0)
-                    lastX = event.getX(0)
-                    lastY = event.getY(0)
-                    lastSampleTimeMs = event.eventTime
-                    motionProcessor.reset()
-                    return true
-                }
-
-                val accelOn = accelerationEnabled
-                val accelStrength = accelerationStrength
-                val smoothing = cameraSmoothing
-
-                // Sample full Android historical touch points for silky-smooth high-Hz tracking
-                val historySize = event.historySize
-                for (h in 0 until historySize) {
-                    val hx = event.getHistoricalX(pIdx, h)
-                    val hy = event.getHistoricalY(pIdx, h)
-                    val ht = event.getHistoricalEventTime(h)
-                    val dx = hx - lastX
-                    val dy = hy - lastY
-                    val dtMs = (ht - lastSampleTimeMs).coerceAtLeast(1L).toFloat()
-                    if (!exceededTapSlop &&
-                        hypot((hx - downX).toDouble(), (hy - downY).toDouble()).toFloat() > tapSlopPx
-                    ) {
-                        exceededTapSlop = true
-                    }
-                    if (dx != 0f || dy != 0f) {
-                        motionProcessor.pushSample(
-                            rawDxPx = dx,
-                            rawDyPx = dy,
-                            dtMs = dtMs,
-                            isVisibleCursorMode = false,
-                            accelerationEnabled = accelOn,
-                            accelerationStrength = accelStrength,
-                            smoothingAmount = smoothing
-                        )
-                    }
-                    lastX = hx
-                    lastY = hy
-                    lastSampleTimeMs = ht
-                }
-
-                val curX = event.getX(pIdx)
-                val curY = event.getY(pIdx)
-                val curT = event.eventTime
-                val dx = curX - lastX
-                val dy = curY - lastY
-                val dtMs = (curT - lastSampleTimeMs).coerceAtLeast(1L).toFloat()
-                if (!exceededTapSlop &&
-                    hypot((curX - downX).toDouble(), (curY - downY).toDouble()).toFloat() > tapSlopPx
-                ) {
-                    exceededTapSlop = true
-                }
-                if (dx != 0f || dy != 0f) {
-                    motionProcessor.pushSample(
-                        rawDxPx = dx,
-                        rawDyPx = dy,
-                        dtMs = dtMs,
-                        isVisibleCursorMode = false,
-                        accelerationEnabled = accelOn,
-                        accelerationStrength = accelStrength,
-                        smoothingAmount = smoothing
-                    )
-                    startVsyncLoopIfNeeded()
-                }
-                lastX = curX
-                lastY = curY
-                lastSampleTimeMs = curT
-                return true
-            }
-
-            MotionEvent.ACTION_POINTER_UP -> {
-                val liftedIdx = event.actionIndex
-                val liftedId = event.getPointerId(liftedIdx)
-                if (liftedId == activePointerId) {
-                    // Hand off cleanly to any remaining finger without resetting or jumping camera
-                    var nextIdx = -1
-                    for (i in 0 until event.pointerCount) {
-                        if (i != liftedIdx) {
-                            nextIdx = i
-                            break
-                        }
-                    }
-                    if (nextIdx >= 0) {
-                        activePointerId = event.getPointerId(nextIdx)
-                        lastX = event.getX(nextIdx)
-                        lastY = event.getY(nextIdx)
-                        lastSampleTimeMs = event.eventTime
-                        motionProcessor.reset()
-                    } else {
-                        activePointerId = MotionEvent.INVALID_POINTER_ID
-                    }
-                }
-                return true
-            }
-
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (motionProcessor.flushResidual(frameDeltaBuf)) {
-                    hasMoved = true
-                    onMoveCursorDelta(frameDeltaBuf[0], frameDeltaBuf[1])
-                }
-                val moved = hasMoved && startedDrag
-                resetGesture()
-                onDragFinished(moved)
-                return true
-            }
-        }
-        return true
-    }
-
-    fun resetGesture() {
-        stopVsyncLoop()
-        motionProcessor.reset()
-        physicalMouseReader.reset()
-        mouseButtonTracker.releaseAll { btn, pressed -> onPhysicalMouseButton(btn, pressed) }
-        isFingerDown = false
-        activePointerId = MotionEvent.INVALID_POINTER_ID
-        hasMoved = false
-        exceededTapSlop = false
-        startedDrag = false
-    }
-
-    fun resetMotionProcessors() {
-        stopVsyncLoop()
-        motionProcessor.reset()
-        physicalMouseReader.reset()
-        mouseButtonTracker.reset()
-    }
-}
 
 /**
  * Pinned, non-draggable floating Mode Cycle Button visible across all overlay layouts and modes.
@@ -2508,57 +1798,6 @@ class PlayCursorModeToggleView(
         canvas.drawText(inputMode.badgeLabel, cx, h * 0.83f, labelPaint)
     }
 
-    var onPhysicalMouseGenericMotion: ((MotionEvent) -> Boolean)? = null
-    @Volatile
-    var consumeAllRawMouseEvents: Boolean = false
-
-    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            return consumeAllRawMouseEvents || handled
-        }
-        if (consumeAllRawMouseEvents && isMouseSourceMotionEvent(event) && !isInjectedMouseMotionEvent(event)) {
-            return true
-        }
-        return super.dispatchGenericMotionEvent(event)
-    }
-
-    override fun onHoverEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            return consumeAllRawMouseEvents || handled
-        }
-        if (consumeAllRawMouseEvents && isMouseSourceMotionEvent(event) && !isInjectedMouseMotionEvent(event)) {
-            return true
-        }
-        return super.onHoverEvent(event)
-    }
-
-    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = onPhysicalMouseGenericMotion?.invoke(event) == true
-            return consumeAllRawMouseEvents || handled
-        }
-        return false
-    }
-
-    var onMouseBackKey: ((pressed: Boolean) -> Unit)? = null
-    private var isMouseBackPressed = false
-
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        if (MouseButtonProtocol.isMouseBackKeyEvent(event)) {
-            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0 && !isMouseBackPressed) {
-                isMouseBackPressed = true
-                onMouseBackKey?.invoke(true)
-            } else if (event.action == android.view.KeyEvent.ACTION_UP && isMouseBackPressed) {
-                isMouseBackPressed = false
-                onMouseBackKey?.invoke(false)
-            }
-            return true
-        }
-        return super.dispatchKeyEvent(event)
-    }
-
     override fun performClick(): Boolean {
         super.performClick()
         return true
@@ -2581,11 +1820,7 @@ class PlayCursorModeToggleView(
     }
 
     private fun handleToggleTouch(event: MotionEvent): Boolean {
-        if (isInjectedMouseMotionEvent(event) || isInjectedCameraTouchEvent(event)) return false
-        if (consumeAllRawMouseEvents && isPhysicalMouseMotionEvent(event)) {
-            onPhysicalMouseGenericMotion?.invoke(event)
-            return true
-        }
+        if (isInjectedUnifiedPointerEvent(event)) return false
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 activePointerId = event.getPointerId(0)
@@ -2650,33 +1885,12 @@ class PlayCursorModeToggleView(
     }
 }
 
-private fun isMouseSourceMotionEvent(event: MotionEvent): Boolean {
-    return PhysicalMouseDeltaReader.isMouseSourceEvent(event)
-}
-
-private fun isInjectedMouseMotionEvent(event: MotionEvent): Boolean {
-    return PhysicalMouseDeltaReader.isInjectedMouseEvent(event)
-}
-
-private fun isPhysicalMouseMotionEvent(event: MotionEvent): Boolean {
-    return PhysicalMouseDeltaReader.isPhysicalMouseEvent(event)
-}
-
-private fun isPrimaryOrSecondaryMouseButtonEvent(event: MotionEvent): Boolean {
-    val action = event.actionMasked
-    if (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE) {
-        val btn = event.actionButton
-        if (btn == MotionEvent.BUTTON_PRIMARY || btn == MotionEvent.BUTTON_SECONDARY) return true
-    }
-    val mask = MotionEvent.BUTTON_PRIMARY or MotionEvent.BUTTON_SECONDARY
-    return (event.buttonState and mask) != 0
-}
-
-private fun isInjectedCameraTouchEvent(event: MotionEvent): Boolean {
+private fun isInjectedUnifiedPointerEvent(event: MotionEvent): Boolean {
     val count = event.pointerCount
     for (i in 0 until count) {
         val id = event.getPointerId(i)
-        if (id == KeyEventMetadata.CAMERA_TOUCH_POINTER_ID ||
+        if (id == KeyEventMetadata.POINTER_ID_CAMERA ||
+            id == KeyEventMetadata.POINTER_ID_CURSOR ||
             id == KeyEventMetadata.MAPPED_LMB_POINTER_ID ||
             id == KeyEventMetadata.MAPPED_RMB_POINTER_ID ||
             id == KeyEventMetadata.MAPPED_MMB_POINTER_ID
