@@ -40,6 +40,7 @@ class McCursorController(
     private var cursorView: McCursorOverlayView? = null
     private var touchSurfaceView: McTouchInputSurfaceView? = null
     private var touchSurfacePassThrough = false
+    private var touchSurfacePointerCapture = false
     @Volatile
     private var isActive = false
     @Volatile
@@ -173,7 +174,8 @@ class McCursorController(
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed updating MC cursor view visibility/position on activate", t)
             }
-            setTouchSurfacePassThroughOnMain(false)
+            touchSurfaceView?.setPointerCaptureEnabled(true)
+            setTouchSurfacePassThroughOnMain(true)
 
             if (!wasActive) {
                 isActive = true
@@ -280,6 +282,7 @@ class McCursorController(
         runOnMain {
             mainHandler.removeCallbacks(passThroughWatchdogRunnable)
             try {
+                touchSurfaceView?.setPointerCaptureEnabled(false)
                 touchSurfaceView?.resetGestureState()
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed resetting MC touch surface on deactivate", t)
@@ -293,7 +296,7 @@ class McCursorController(
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed hiding MC cursor views on deactivate", t)
             }
-            setTouchSurfacePassThroughOnMain(true)
+            setTouchSurfacePassThroughOnMain(true, enablePointerCapture = false)
         }
     }
 
@@ -404,25 +407,42 @@ class McCursorController(
         }
     }
 
-    private fun setTouchSurfacePassThroughOnMain(passThrough: Boolean): Boolean {
+    private fun setTouchSurfacePassThroughOnMain(
+        passThrough: Boolean,
+        enablePointerCapture: Boolean = isActive
+    ): Boolean {
         val view = touchSurfaceView ?: return false
-        if (touchSurfacePassThrough == passThrough) return false
+        val effectivePassThrough = passThrough || enablePointerCapture
+        if (touchSurfacePassThrough == effectivePassThrough &&
+            touchSurfacePointerCapture == enablePointerCapture
+        ) {
+            return false
+        }
         val params = view.layoutParams as? WindowManager.LayoutParams ?: return false
-        params.flags = if (passThrough) {
-            params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        } else {
-            params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        params.flags = (params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL).let { base ->
+            val withTouch = if (effectivePassThrough) {
+                base or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            } else {
+                base and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            }
+            if (enablePointerCapture) {
+                withTouch and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+            } else {
+                withTouch or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            }
         }
         if (!view.isAttachedToWindow) {
-            touchSurfacePassThrough = passThrough
+            touchSurfacePassThrough = effectivePassThrough
+            touchSurfacePointerCapture = enablePointerCapture
             return false
         }
         return try {
             windowManager.updateViewLayout(view, params)
-            touchSurfacePassThrough = passThrough
+            touchSurfacePassThrough = effectivePassThrough
+            touchSurfacePointerCapture = enablePointerCapture
             true
         } catch (t: Throwable) {
-            Log.e(TAG, "Failed updating MC touch surface pass-through=$passThrough", t)
+            Log.e(TAG, "Failed updating MC touch surface pass-through=$effectivePassThrough capture=$enablePointerCapture", t)
             false
         }
     }
@@ -437,7 +457,8 @@ class McCursorController(
             Log.w(TAG, "Skipping MC touch surface addView: overlay permission missing")
             return false
         }
-        val passThrough = !initiallyVisible
+        val enableCapture = initiallyVisible
+        val passThrough = true
         val surface = McTouchInputSurfaceView(
             context = context,
             onMoveDelta = { dx, dy -> handleMoveDelta(dx, dy) },
@@ -446,9 +467,14 @@ class McCursorController(
             onScroll = { vScroll -> engine.scroll(vScroll) }
         ).apply {
             visibility = if (initiallyVisible) View.VISIBLE else View.GONE
+            setPointerCaptureEnabled(enableCapture)
         }
-        val params = McTouchInputSurfaceView.buildWindowParams(passThrough = passThrough)
+        val params = McTouchInputSurfaceView.buildWindowParams(
+            passThrough = passThrough,
+            enablePointerCapture = enableCapture
+        )
         touchSurfacePassThrough = passThrough
+        touchSurfacePointerCapture = enableCapture
         return try {
             windowManager.addView(surface, params)
             touchSurfaceView = surface

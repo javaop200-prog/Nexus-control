@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -1864,6 +1865,8 @@ class FullScreenVirtualMouseSurfaceView(
     private var hasMoved = false
     private var exceededTapSlop = false
     private var startedDrag = false
+    private var pointerCaptureEnabled = false
+    private var lastCapturedSampleTimeMs = 0L
 
     private val vsyncCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
@@ -1881,15 +1884,59 @@ class FullScreenVirtualMouseSurfaceView(
     }
 
     init {
-        isFocusable = false
-        isFocusableInTouchMode = false
+        isFocusable = true
+        isFocusableInTouchMode = true
         setBackgroundColor(Color.TRANSPARENT)
         setWillNotDraw(true)
         setOnTouchListener { _, event -> handleSurfaceTouch(event) }
     }
 
+    fun setPointerCaptureEnabled(enabled: Boolean) {
+        pointerCaptureEnabled = enabled
+        isFocusable = enabled
+        isFocusableInTouchMode = enabled
+        if (enabled) {
+            if (isAttachedToWindow && hasWindowFocus()) {
+                requestFocus()
+                requestCaptureSafely()
+            }
+        } else {
+            releaseCaptureSafely()
+            clearFocus()
+        }
+    }
+
+    private fun requestCaptureSafely() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isAttachedToWindow && hasWindowFocus()) {
+            runCatching { requestPointerCapture() }
+        }
+    }
+
+    private fun releaseCaptureSafely() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                if (hasPointerCapture()) {
+                    releasePointerCapture()
+                }
+            }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus && pointerCaptureEnabled) {
+            requestFocus()
+            requestCaptureSafely()
+        } else if (!hasWindowFocus) {
+            releaseCaptureSafely()
+            lastCapturedSampleTimeMs = 0L
+        }
+    }
+
     override fun onDetachedFromWindow() {
+        releaseCaptureSafely()
         stopVsyncLoop()
+        lastCapturedSampleTimeMs = 0L
         motionProcessor.reset()
         physicalMouseReader.reset()
         mouseButtonTracker.releaseAll { btn, pressed -> onPhysicalMouseButton(btn, pressed) }
@@ -1897,7 +1944,9 @@ class FullScreenVirtualMouseSurfaceView(
     }
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        if (MouseButtonProtocol.isMouseBackKeyEvent(event)) {
+        val isMouseBack = (event.keyCode == KeyEvent.KEYCODE_BACK && event.isFromSource(InputDevice.SOURCE_MOUSE)) ||
+            MouseButtonProtocol.isMouseBackKeyEvent(event)
+        if (isMouseBack) {
             when (event.action) {
                 android.view.KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) {
                     mouseButtonTracker.setButton(MotionEvent.BUTTON_SECONDARY, true) { btn, pressed ->
@@ -1924,11 +1973,120 @@ class FullScreenVirtualMouseSurfaceView(
     }
 
     override fun onCapturedPointerEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouseMotionEvent(event)) {
-            val handled = handlePhysicalMouseEvent(event)
-            return consumeAllRawMouseEvents || handled
+        when (event.actionMasked) {
+            MotionEvent.ACTION_SCROLL -> {
+                val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                if (vScroll.isFinite() && vScroll != 0f) {
+                    onPhysicalMouseScroll(vScroll)
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                mouseButtonTracker.releaseAll { btn, pressed ->
+                    onPhysicalMouseButton(btn, pressed)
+                }
+                lastCapturedSampleTimeMs = 0L
+                physicalMouseReader.reset()
+                return true
+            }
+            MotionEvent.ACTION_BUTTON_PRESS -> {
+                val trackerChanged = mouseButtonTracker.update(event.buttonState) { btn, pressed ->
+                    onPhysicalMouseButton(btn, pressed)
+                }
+                val actionBtn = event.actionButton
+                if (!trackerChanged && actionBtn != 0) {
+                    mouseButtonTracker.setButton(actionBtn, true) { btn, pressed ->
+                        onPhysicalMouseButton(btn, pressed)
+                    }
+                }
+                return true
+            }
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                val trackerChanged = mouseButtonTracker.update(event.buttonState) { btn, pressed ->
+                    onPhysicalMouseButton(btn, pressed)
+                }
+                val actionBtn = event.actionButton
+                if (!trackerChanged && actionBtn != 0) {
+                    mouseButtonTracker.setButton(actionBtn, false) { btn, pressed ->
+                        onPhysicalMouseButton(btn, pressed)
+                    }
+                }
+                return true
+            }
         }
-        return super.onCapturedPointerEvent(event)
+
+        mouseButtonTracker.update(event.buttonState) { btn, pressed ->
+            onPhysicalMouseButton(btn, pressed)
+        }
+
+        var moved = false
+        for (h in 0 until event.historySize) {
+            val hRelX = event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, 0, h)
+            val hRelY = event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_Y, 0, h)
+            val hAxisX = event.getHistoricalAxisValue(MotionEvent.AXIS_X, 0, h)
+            val hAxisY = event.getHistoricalAxisValue(MotionEvent.AXIS_Y, 0, h)
+            val hdx = when {
+                hRelX.isFinite() && hRelX != 0f -> hRelX
+                hAxisX.isFinite() && hAxisX != 0f -> hAxisX
+                else -> event.getHistoricalX(0, h).takeIf { it.isFinite() } ?: 0f
+            }
+            val hdy = when {
+                hRelY.isFinite() && hRelY != 0f -> hRelY
+                hAxisY.isFinite() && hAxisY != 0f -> hAxisY
+                else -> event.getHistoricalY(0, h).takeIf { it.isFinite() } ?: 0f
+            }
+            val hTime = event.getHistoricalEventTime(h)
+            val dtMs = if (lastCapturedSampleTimeMs > 0L) (hTime - lastCapturedSampleTimeMs).coerceAtLeast(1L).toFloat() else 8f
+            lastCapturedSampleTimeMs = hTime
+            if (hdx != 0f || hdy != 0f) {
+                motionProcessor.pushSample(
+                    rawDxPx = hdx,
+                    rawDyPx = hdy,
+                    dtMs = dtMs,
+                    isVisibleCursorMode = false,
+                    accelerationEnabled = accelerationEnabled,
+                    accelerationStrength = accelerationStrength,
+                    smoothingAmount = cameraSmoothing,
+                    isPhysicalMouse = true
+                )
+                moved = true
+            }
+        }
+
+        val relX = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
+        val relY = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+        val axisX = event.getAxisValue(MotionEvent.AXIS_X)
+        val axisY = event.getAxisValue(MotionEvent.AXIS_Y)
+        val dx = when {
+            relX.isFinite() && relX != 0f -> relX
+            axisX.isFinite() && axisX != 0f -> axisX
+            else -> event.x.takeIf { it.isFinite() } ?: 0f
+        }
+        val dy = when {
+            relY.isFinite() && relY != 0f -> relY
+            axisY.isFinite() && axisY != 0f -> axisY
+            else -> event.y.takeIf { it.isFinite() } ?: 0f
+        }
+        val curTime = event.eventTime
+        val dtMs = if (lastCapturedSampleTimeMs > 0L) (curTime - lastCapturedSampleTimeMs).coerceAtLeast(1L).toFloat() else 8f
+        lastCapturedSampleTimeMs = curTime
+        if (dx != 0f || dy != 0f) {
+            motionProcessor.pushSample(
+                rawDxPx = dx,
+                rawDyPx = dy,
+                dtMs = dtMs,
+                isVisibleCursorMode = false,
+                accelerationEnabled = accelerationEnabled,
+                accelerationStrength = accelerationStrength,
+                smoothingAmount = cameraSmoothing,
+                isPhysicalMouse = true
+            )
+            moved = true
+        }
+        if (moved) {
+            startVsyncLoopIfNeeded()
+        }
+        return true
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {

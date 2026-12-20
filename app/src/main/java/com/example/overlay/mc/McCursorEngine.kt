@@ -62,6 +62,13 @@ class McCursorEngine(
     @Volatile
     private var frameIntervalMs: Long = 16L
 
+    /** Optional resolver for mapped button coordinates (e.g. RMB button in M-C mode). */
+    @Volatile
+    var mappedButtonPointResolver: ((buttonMask: Int) -> Pair<Float, Float>?)? = null
+
+    private val activeSecondaryTouchCoords = HashMap<Int, Pair<Float, Float>>()
+    private val secondaryTouchDownUptimeMs = HashMap<Int, Long>()
+
     private val moveLock = Any()
     private var hasPendingMove = false
     private var pendingTargetX = 640f
@@ -159,33 +166,44 @@ class McCursorEngine(
             if (released) return@post
 
             pendingClickReleaseRunnables.remove(button)?.let { workerHandler.removeCallbacks(it) }
+            val targetCoords = if (button == LEFT_BUTTON) {
+                targetX to targetY
+            } else {
+                mappedButtonPointResolver?.invoke(button) ?: (targetX to targetY)
+            }
+            val ptrId = pointerIdForButton(button)
             if (button == LEFT_BUTTON && leftTouchActive) {
                 return@post
             }
+            if (button != LEFT_BUTTON && activeSecondaryTouchCoords.containsKey(button)) {
+                return@post
+            }
+            pauseHoverBeforeLeftTouch()
             val pressedOk = try {
-                if (button == LEFT_BUTTON) {
-                    pauseHoverBeforeLeftTouch()
-                    shizukuBridge.injectVirtualTouchDown(
-                        KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID,
-                        targetX,
-                        targetY
-                    ).also { ok ->
-                        if (ok) {
+                shizukuBridge.injectVirtualTouchDown(
+                    ptrId,
+                    targetCoords.first,
+                    targetCoords.second
+                ).also { ok ->
+                    if (ok) {
+                        val now = SystemClock.uptimeMillis()
+                        if (button == LEFT_BUTTON) {
                             leftTouchActive = true
-                            leftTouchDownUptimeMs = SystemClock.uptimeMillis()
+                            leftTouchDownUptimeMs = now
+                        } else {
+                            activeSecondaryTouchCoords[button] = targetCoords
+                            secondaryTouchDownUptimeMs[button] = now
                         }
                     }
-                } else {
-                    shizukuBridge.mcMouseButton(button, pressed = true, x = targetX, y = targetY)
                 }
             } catch (t: Throwable) {
-                Log.e(TAG, "MC clickPulse press failed", t)
+                Log.e(TAG, "MC clickPulse press failed (button=$button)", t)
                 false
             }
             if (!pressedOk) {
                 if (activeButtonMask == 0) {
                     notifyPassThroughAsync(false)
-                    if (button == LEFT_BUTTON) resumeHoverAfterClick(targetX, targetY)
+                    resumeHoverAfterClick(targetX, targetY)
                 }
                 return@post
             }
@@ -197,16 +215,7 @@ class McCursorEngine(
                 if (button == LEFT_BUTTON) {
                     completeLeftTouchReleaseOnWorker()
                 } else {
-                    try {
-                        shizukuBridge.mcMouseButton(button, pressed = false, x = cursorX, y = cursorY)
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "MC clickPulse release failed", t)
-                    }
-                    val nextMask = activeButtonMask and button.inv()
-                    updateActiveButtonMask(nextMask)
-                    if (nextMask == 0) {
-                        notifyPassThroughAsync(false)
-                    }
+                    completeSecondaryTouchReleaseOnWorker(button)
                 }
             }
             pendingClickReleaseRunnables[button] = releaseRunnable
@@ -295,30 +304,73 @@ class McCursorEngine(
                 return@post
             }
 
-            pendingClickReleaseRunnables.remove(button)?.let { workerHandler.removeCallbacks(it) }
-
-            if (pressed && settleMs > 0L) {
-                runCatching { Thread.sleep(settleMs) }
-                if (released) return@post
-            }
-
-            val ok = try {
-                shizukuBridge.mcMouseButton(button, pressed = pressed, x = targetX, y = targetY)
-            } catch (t: Throwable) {
-                Log.e(TAG, "MC setButton($button, $pressed) failed", t)
-                false
-            }
+            val ptrId = pointerIdForButton(button)
             if (pressed) {
+                val hadPendingRelease = pendingClickReleaseRunnables.remove(button)?.let {
+                    workerHandler.removeCallbacks(it)
+                    true
+                } ?: false
+                if (hadPendingRelease && activeSecondaryTouchCoords.containsKey(button)) {
+                    releaseSecondaryTouchIfHeld(button)
+                }
+                if (activeSecondaryTouchCoords.containsKey(button)) {
+                    return@post
+                }
+                if (settleMs > 0L) {
+                    runCatching { Thread.sleep(settleMs) }
+                    if (released) return@post
+                }
+                val targetCoords = mappedButtonPointResolver?.invoke(button) ?: (targetX to targetY)
+                pauseHoverBeforeLeftTouch()
+                val ok = try {
+                    shizukuBridge.injectVirtualTouchDown(
+                        ptrId,
+                        targetCoords.first,
+                        targetCoords.second
+                    ).also { injected ->
+                        if (injected) {
+                            activeSecondaryTouchCoords[button] = targetCoords
+                            secondaryTouchDownUptimeMs[button] = SystemClock.uptimeMillis()
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "MC setButton touch down failed (button=$button)", t)
+                    false
+                }
                 if (ok) {
                     updateActiveButtonMask(activeButtonMask or button)
                 } else if (activeButtonMask == 0) {
                     notifyPassThroughAsync(false)
+                    resumeHoverAfterClick(targetX, targetY)
                 }
             } else {
-                val nextMask = activeButtonMask and button.inv()
-                updateActiveButtonMask(nextMask)
-                if (nextMask == 0) {
-                    notifyPassThroughAsync(false)
+                if (!activeSecondaryTouchCoords.containsKey(button)) {
+                    val nextMask = activeButtonMask and button.inv()
+                    updateActiveButtonMask(nextMask)
+                    if (nextMask == 0) notifyPassThroughAsync(false)
+                    return@post
+                }
+                if (pendingClickReleaseRunnables.containsKey(button)) {
+                    return@post
+                }
+                val downMs = secondaryTouchDownUptimeMs[button] ?: 0L
+                val elapsed = SystemClock.uptimeMillis() - downMs
+                val remainingMs = if (downMs > 0L) {
+                    (MIN_LEFT_HOLD_MS - elapsed).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+                if (remainingMs > 0L) {
+                    val releaseRunnable = Runnable {
+                        pendingClickReleaseRunnables.remove(button)
+                        if (!released) {
+                            completeSecondaryTouchReleaseOnWorker(button)
+                        }
+                    }
+                    pendingClickReleaseRunnables[button] = releaseRunnable
+                    workerHandler.postDelayed(releaseRunnable, remainingMs)
+                } else {
+                    completeSecondaryTouchReleaseOnWorker(button)
                 }
             }
         }
@@ -362,6 +414,7 @@ class McCursorEngine(
         workerHandler.post {
             cancelPendingClickReleases()
             releaseLeftTouchIfHeld()
+            releaseAllSecondaryTouchesIfHeld()
             try {
                 shizukuBridge.mcMouseReset()
             } catch (t: Throwable) {
@@ -388,6 +441,7 @@ class McCursorEngine(
             try {
                 cancelPendingClickReleases()
                 releaseLeftTouchIfHeld()
+                releaseAllSecondaryTouchesIfHeld()
                 try {
                     shizukuBridge.mcMouseReset()
                 } catch (t: Throwable) {
@@ -434,7 +488,7 @@ class McCursorEngine(
     }
 
     private fun resumeHoverAfterClick(x: Float, y: Float) {
-        if (released || leftTouchActive || activeButtonMask != 0) return
+        if (released || leftTouchActive || activeSecondaryTouchCoords.isNotEmpty() || activeButtonMask != 0) return
         try {
             val ok = shizukuBridge.mcMouseMove(x, y, 0f, 0f)
             if (ok) {
@@ -446,7 +500,41 @@ class McCursorEngine(
                 }
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "MC hover resume after LMB release failed", t)
+            Log.e(TAG, "MC hover resume after touch release failed", t)
+        }
+    }
+
+    private fun pointerIdForButton(button: Int): Int = when (button) {
+        LEFT_BUTTON -> KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID
+        RIGHT_BUTTON -> KeyEventMetadata.MAPPED_RMB_POINTER_ID
+        else -> KeyEventMetadata.MAPPED_MMB_POINTER_ID
+    }
+
+    private fun completeSecondaryTouchReleaseOnWorker(button: Int) {
+        releaseSecondaryTouchIfHeld(button)
+        val nextMask = activeButtonMask and button.inv()
+        updateActiveButtonMask(nextMask)
+        if (nextMask == 0) {
+            notifyPassThroughAsync(false)
+            resumeHoverAfterClick(cursorX, cursorY)
+        }
+    }
+
+    private fun releaseSecondaryTouchIfHeld(button: Int) {
+        val coords = activeSecondaryTouchCoords.remove(button) ?: return
+        secondaryTouchDownUptimeMs.remove(button)
+        val ptrId = pointerIdForButton(button)
+        try {
+            shizukuBridge.injectVirtualTouchUp(ptrId, coords.first, coords.second)
+        } catch (t: Throwable) {
+            Log.e(TAG, "MC secondary touch release failed (button=$button)", t)
+        }
+    }
+
+    private fun releaseAllSecondaryTouchesIfHeld() {
+        val buttons = activeSecondaryTouchCoords.keys.toList()
+        for (button in buttons) {
+            releaseSecondaryTouchIfHeld(button)
         }
     }
 

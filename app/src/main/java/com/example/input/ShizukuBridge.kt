@@ -101,6 +101,10 @@ class ShizukuBridge(private val context: Context) {
     private var directBinderInjector: BinderInjector? = null
 
     @Volatile
+    var lastInjectError: String? = null
+        private set
+
+    @Volatile
     private var reconnectJob: Job? = null
 
     @Volatile
@@ -1627,53 +1631,124 @@ class ShizukuBridge(private val context: Context) {
 
     // ==================== DIRECT BINDER FALLBACK HELPERS ====================
 
+    private fun buildBinderInjector(target: Any): BinderInjector? {
+        val allMethods = (target.javaClass.methods.toList() + target.javaClass.declaredMethods.toList())
+            .distinctBy { "${it.name}:${it.parameterTypes.joinToString(",") { p -> p.name }}" }
+
+        val twoArg = allMethods.firstOrNull { m ->
+            m.name == "injectInputEvent" &&
+                m.parameterTypes.size == 2 &&
+                InputEvent::class.java.isAssignableFrom(m.parameterTypes[0]) &&
+                m.parameterTypes[1] == Int::class.javaPrimitiveType
+        }
+        if (twoArg != null) {
+            twoArg.isAccessible = true
+            return BinderInjector(target, twoArg, 2)
+        }
+
+        val threeArg = allMethods.firstOrNull { m ->
+            (m.name == "injectInputEventToTarget" || m.name == "injectInputEvent") &&
+                m.parameterTypes.size == 3 &&
+                InputEvent::class.java.isAssignableFrom(m.parameterTypes[0]) &&
+                m.parameterTypes[1] == Int::class.javaPrimitiveType &&
+                m.parameterTypes[2] == Int::class.javaPrimitiveType
+        }
+        if (threeArg != null) {
+            threeArg.isAccessible = true
+            return BinderInjector(target, threeArg, 3)
+        }
+        return null
+    }
+
     private fun createDirectBinderInjector(): BinderInjector? {
-        return runCatching {
-            val rawBinder = SystemServiceHelper.getSystemService("input") ?: return null
+        val errors = ArrayList<String>(3)
+
+        // Strategy 1: Shizuku SystemServiceHelper -> ShizukuBinderWrapper -> IInputManager
+        runCatching {
+            val rawBinder = SystemServiceHelper.getSystemService("input")
+                ?: throw IllegalStateException("SystemServiceHelper returned null for 'input'")
             val wrapped = ShizukuBinderWrapper(rawBinder)
             val stubClass = Class.forName("android.hardware.input.IInputManager\$Stub")
             val asInterface = stubClass.getMethod("asInterface", IBinder::class.java)
-            val iInputManager = asInterface.invoke(null, wrapped) ?: return null
-
-            val allMethods = (iInputManager.javaClass.methods.toList() + iInputManager.javaClass.declaredMethods.toList())
-                .distinctBy { "${it.name}:${it.parameterTypes.joinToString(",") { p -> p.name }}" }
-
-            val twoArg = allMethods.firstOrNull { m ->
-                m.name == "injectInputEvent" &&
-                    m.parameterTypes.size == 2 &&
-                    InputEvent::class.java.isAssignableFrom(m.parameterTypes[0]) &&
-                    m.parameterTypes[1] == Int::class.javaPrimitiveType
-            }
-            if (twoArg != null) {
-                twoArg.isAccessible = true
-                return BinderInjector(iInputManager, twoArg, 2)
+            val iInputManager = asInterface.invoke(null, wrapped)
+                ?: throw IllegalStateException("IInputManager.Stub.asInterface returned null")
+            buildBinderInjector(iInputManager)
+                ?: throw NoSuchMethodException("No injectInputEvent method on IInputManager")
+        }.onSuccess { return it }
+            .onFailure { err ->
+                val root = err.cause ?: err
+                errors.add("SystemServiceHelper: ${root.javaClass.simpleName}: ${root.message}")
             }
 
-            val threeArg = allMethods.firstOrNull { m ->
-                (m.name == "injectInputEventToTarget" || m.name == "injectInputEvent") &&
-                    m.parameterTypes.size == 3 &&
-                    InputEvent::class.java.isAssignableFrom(m.parameterTypes[0]) &&
-                    m.parameterTypes[1] == Int::class.javaPrimitiveType &&
-                    m.parameterTypes[2] == Int::class.javaPrimitiveType
+        // Strategy 2: android.os.ServiceManager.getService("input") -> ShizukuBinderWrapper -> IInputManager
+        runCatching {
+            val smClass = Class.forName("android.os.ServiceManager")
+            val getService = smClass.getMethod("getService", String::class.java)
+            val rawBinder = getService.invoke(null, "input") as? IBinder
+                ?: throw IllegalStateException("ServiceManager.getService('input') returned null")
+            val binder: IBinder = runCatching { ShizukuBinderWrapper(rawBinder) }.getOrDefault(rawBinder)
+            val stubClass = Class.forName("android.hardware.input.IInputManager\$Stub")
+            val asInterface = stubClass.getMethod("asInterface", IBinder::class.java)
+            val iInputManager = asInterface.invoke(null, binder)
+                ?: throw IllegalStateException("IInputManager.Stub.asInterface(ServiceManager) returned null")
+            buildBinderInjector(iInputManager)
+                ?: throw NoSuchMethodException("No injectInputEvent method on ServiceManager IInputManager")
+        }.onSuccess { return it }
+            .onFailure { err ->
+                val root = err.cause ?: err
+                errors.add("ServiceManager: ${root.javaClass.simpleName}: ${root.message}")
             }
-            if (threeArg != null) {
-                threeArg.isAccessible = true
-                return BinderInjector(iInputManager, threeArg, 3)
+
+        // Strategy 3: android.hardware.input.InputManagerGlobal.getInstance() fallback (Android 14–16)
+        runCatching {
+            val imgClass = Class.forName("android.hardware.input.InputManagerGlobal")
+            val instance = imgClass.getMethod("getInstance").invoke(null)
+                ?: throw IllegalStateException("InputManagerGlobal.getInstance() returned null")
+            buildBinderInjector(instance)?.let { return it }
+            val mImField = imgClass.getDeclaredField("mIm").apply { isAccessible = true }
+            val mIm = mImField.get(instance)
+                ?: throw IllegalStateException("InputManagerGlobal.mIm is null")
+            buildBinderInjector(mIm)
+                ?: throw NoSuchMethodException("No injectInputEvent method on InputManagerGlobal.mIm")
+        }.onSuccess { return it }
+            .onFailure { err ->
+                val root = err.cause ?: err
+                errors.add("InputManagerGlobal: ${root.javaClass.simpleName}: ${root.message}")
             }
-            null
-        }.getOrNull()
+
+        val combined = errors.joinToString(" | ")
+        lastInjectError = "createDirectBinderInjector failed: $combined"
+        Log.e("ShizukuInject", lastInjectError!!)
+        return null
     }
 
     private fun invokeBinderInject(injector: BinderInjector, event: InputEvent): Boolean {
         return runCatching {
+            runCatching {
+                setDisplayIdMethod?.invoke(event, Display.DEFAULT_DISPLAY)
+            }.onFailure { err ->
+                val root = err.cause ?: err
+                Log.w("ShizukuInject", "setDisplayId(0) skipped: ${root.javaClass.simpleName}: ${root.message}")
+            }
             val res = if (injector.argCount == 3) {
                 injector.method.invoke(injector.iInputManager, event, INJECT_INPUT_EVENT_MODE_ASYNC, INVALID_UID)
             } else {
                 injector.method.invoke(injector.iInputManager, event, INJECT_INPUT_EVENT_MODE_ASYNC)
             }
-            (res as? Boolean) ?: true
+            val ok = (res as? Boolean) ?: true
+            if (ok) {
+                lastInjectError = null
+            } else {
+                val msg = "injectInputEvent returned false (${event.javaClass.simpleName})"
+                lastInjectError = msg
+                Log.e("ShizukuInject", msg)
+            }
+            ok
         }.onFailure { err ->
             val root = err.cause ?: err
+            val msg = "${root.javaClass.simpleName}: ${root.message}"
+            lastInjectError = msg
+            Log.e("ShizukuInject", "injectInputEvent failed: $msg", root)
             val fatal = root is DeadObjectException ||
                 root is SecurityException ||
                 root is IllegalArgumentException ||

@@ -1127,8 +1127,11 @@ class FloatingOverlayService :
 
         clearControlWindows()
         lastControlRenderSignature = signature
-        if (!isEditMode && !isHudVisible) return true
-        if (controls.isEmpty()) return true
+        if ((!isEditMode && !isHudVisible) || controls.isEmpty()) {
+            refreshOcclusionSnapshot()
+            syncRawMouseConsumptionFlags()
+            return true
+        }
 
         val appContainer = PojavControlApp.from(this).container
         val density = resources.displayMetrics.density
@@ -2029,26 +2032,32 @@ class FloatingOverlayService :
     private fun shouldEnableCursorTipPassThrough(): Boolean = false
 
     private fun syncRawMouseConsumptionFlags() {
-        virtualCursorBgView?.consumeAllRawMouseEvents = false
-        toggleBallView?.consumeAllRawMouseEvents = false
-        cursorModeToggleView?.consumeAllRawMouseEvents = false
+        val consumeRaw = !isEditMode && isHudVisible
+        virtualCursorBgView?.consumeAllRawMouseEvents = consumeRaw
+        toggleBallView?.consumeAllRawMouseEvents = consumeRaw
+        cursorModeToggleView?.consumeAllRawMouseEvents = consumeRaw
         for (i in controlWindows.indices) {
             when (val v = controlWindows[i].view) {
-                is PlayControlButtonView -> v.consumeAllRawMouseEvents = false
-                is PlayJoystickView -> v.consumeAllRawMouseEvents = false
-                is PlayDrawerHeaderView -> v.consumeAllRawMouseEvents = false
+                is PlayControlButtonView -> v.consumeAllRawMouseEvents = consumeRaw
+                is PlayJoystickView -> v.consumeAllRawMouseEvents = consumeRaw
+                is PlayDrawerHeaderView -> v.consumeAllRawMouseEvents = consumeRaw
             }
         }
     }
 
-    private fun createFullScreenCursorBgParams(initiallyTouchable: Boolean): WindowManager.LayoutParams {
+    private fun createFullScreenCursorBgParams(
+        initiallyTouchable: Boolean,
+        enablePointerCapture: Boolean = !isEditMode && isHudVisible && !isMcCursorModeActive()
+    ): WindowManager.LayoutParams {
         val (_, sh) = cachedScreenDimensionsPx()
-        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+        var flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
             WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-        if (!initiallyTouchable) {
+        if (enablePointerCapture || !initiallyTouchable) {
             flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        if (!enablePointerCapture) {
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         }
         return WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -2074,7 +2083,8 @@ class FloatingOverlayService :
         if (virtualCursorBgView != null && virtualCursorBgParams != null) {
             return false
         }
-        val bgParams = createFullScreenCursorBgParams(initiallyTouchable)
+        val enableCapture = !isEditMode && isHudVisible && !isMcCursorModeActive()
+        val bgParams = createFullScreenCursorBgParams(initiallyTouchable, enableCapture)
         val bgView = FullScreenVirtualMouseSurfaceView(
             context = this,
             onMoveCursorDelta = { smoothedDx, smoothedDy ->
@@ -2100,7 +2110,8 @@ class FloatingOverlayService :
             onHoverCursorDelta = { _, _ -> }
         )
         applySurfaceMotionConfig(bgView, settingsFlowState.value)
-        isVirtualCursorBgPassThrough = !initiallyTouchable
+        bgView.setPointerCaptureEnabled(enableCapture)
+        isVirtualCursorBgPassThrough = enableCapture || !initiallyTouchable
         if (!initiallyTouchable && isCameraCursorModeActive()) {
             cameraTouchPassThroughActive = true
             cameraBgPassThroughSetAtMs = SystemClock.uptimeMillis()
@@ -2110,6 +2121,32 @@ class FloatingOverlayService :
         virtualCursorBgParams = bgParams
         safeAddView(bgView, bgParams)
         return true
+    }
+
+    private fun applyBgCaptureAndTouchFlags(
+        bgView: FullScreenVirtualMouseSurfaceView,
+        bgParams: WindowManager.LayoutParams,
+        enablePointerCapture: Boolean,
+        passThrough: Boolean
+    ) {
+        bgView.setPointerCaptureEnabled(enablePointerCapture)
+        val wantNotTouchable = enablePointerCapture || passThrough
+        var newFlags = bgParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        newFlags = if (wantNotTouchable) {
+            newFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            newFlags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        newFlags = if (enablePointerCapture) {
+            newFlags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+        } else {
+            newFlags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        }
+        isVirtualCursorBgPassThrough = wantNotTouchable
+        if (newFlags != bgParams.flags) {
+            bgParams.flags = newFlags
+            safeUpdateViewLayout(bgView, bgParams)
+        }
     }
 
     private fun forwardPhysicalMouseGenericMotion(event: MotionEvent): Boolean {
@@ -2131,7 +2168,12 @@ class FloatingOverlayService :
     }
 
     private fun handlePhysicalMouseButton(buttonMask: Int, pressed: Boolean) {
-        if (isDestroyed || !shouldShowVirtualCursor()) return
+        if (isDestroyed || isEditMode || !isHudVisible) return
+        if (shouldShowVirtualCursor() && isMcCursorModeActive()) {
+            if (mcCursorController?.handleExternalMouseButton(buttonMask, pressed) == true) {
+                return
+            }
+        }
         val code = when (buttonMask) {
             MotionEvent.BUTTON_PRIMARY -> MouseKeyCodes.MOUSE_LMB
             MotionEvent.BUTTON_SECONDARY -> MouseKeyCodes.MOUSE_RMB
@@ -2146,7 +2188,7 @@ class FloatingOverlayService :
     }
 
     private fun applySurfaceMotionConfig(view: FullScreenVirtualMouseSurfaceView, settings: OverlaySettings) {
-        view.consumeAllRawMouseEvents = false
+        view.consumeAllRawMouseEvents = !isEditMode && isHudVisible
         view.accelerationEnabled = settings.mouseAccelerationEnabled
         view.accelerationStrength = settings.mouseAccelerationStrength.coerceIn(0f, 2f)
         view.cameraSmoothing = settings.cameraSmoothing.coerceIn(0f, 1f)
@@ -2220,13 +2262,12 @@ class FloatingOverlayService :
                 bg.resetGesture()
                 virtualCursorBgParams?.let { bp ->
                     restoreBgFullScreenBoundsIfShrunk(bg, bp)
-                    if (!isVirtualCursorBgPassThrough ||
-                        (bp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
-                    ) {
-                        isVirtualCursorBgPassThrough = true
-                        bp.flags = bp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                        safeUpdateViewLayout(bg, bp)
-                    }
+                    applyBgCaptureAndTouchFlags(
+                        bgView = bg,
+                        bgParams = bp,
+                        enablePointerCapture = false,
+                        passThrough = true
+                    )
                 }
             }
             restoreAllCursorHoverPassThroughControls()
@@ -2268,6 +2309,7 @@ class FloatingOverlayService :
         val bgParams = virtualCursorBgParams ?: return
         applySurfaceMotionConfig(bgView, settings)
 
+        val captureEnabled = !isEditMode && isHudVisible
         if (!shouldEnable) {
             mainHandler.removeCallbacks(cameraIdleReleaseRunnable)
             deactivateCameraTouchDragSession()
@@ -2275,13 +2317,12 @@ class FloatingOverlayService :
             cameraTouchPassThroughActive = false
             bgView.resetGesture()
             restoreBgFullScreenBoundsIfShrunk(bgView, bgParams)
-            if (!isVirtualCursorBgPassThrough ||
-                (bgParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
-            ) {
-                isVirtualCursorBgPassThrough = true
-                bgParams.flags = bgParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                safeUpdateViewLayout(bgView, bgParams)
-            }
+            applyBgCaptureAndTouchFlags(
+                bgView = bgView,
+                bgParams = bgParams,
+                enablePointerCapture = captureEnabled,
+                passThrough = true
+            )
         } else {
             mainHandler.removeCallbacks(cameraIdleReleaseRunnable)
             deactivateCameraTouchDragSession()
@@ -2290,13 +2331,12 @@ class FloatingOverlayService :
             if (!bgView.isFingerDown) {
                 restoreBgFullScreenBoundsIfShrunk(bgView, bgParams)
             }
-            if (isVirtualCursorBgPassThrough ||
-                (bgParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
-            ) {
-                isVirtualCursorBgPassThrough = false
-                bgParams.flags = bgParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-                safeUpdateViewLayout(bgView, bgParams)
-            }
+            applyBgCaptureAndTouchFlags(
+                bgView = bgView,
+                bgParams = bgParams,
+                enablePointerCapture = captureEnabled,
+                passThrough = captureEnabled
+            )
         }
 
         restoreAllCursorHoverPassThroughControls()
@@ -2619,7 +2659,7 @@ class FloatingOverlayService :
 
     private fun restoreCameraBgAfterTouchDown() {
         cameraTouchPassThroughActive = false
-        if (isDestroyed || !shouldShowVirtualCursor() || isMcCursorModeActive()) return
+        if (isDestroyed || !shouldShowVirtualCursor() || isMcCursorModeActive() || (!isEditMode && isHudVisible)) return
         val bgView = virtualCursorBgView ?: return
         val bgParams = virtualCursorBgParams ?: return
         if (isVirtualCursorBgPassThrough ||
@@ -2663,9 +2703,12 @@ class FloatingOverlayService :
         mcCursorController?.deactivate()
 
         virtualCursorBgView?.let { bg ->
+            bg.setPointerCaptureEnabled(false)
             bg.resetGesture()
             virtualCursorBgParams?.let { bp ->
-                bp.flags = bp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                bp.flags = bp.flags or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 safeUpdateViewLayout(bg, bp)
             }
             safeRemoveView(bg)

@@ -2,6 +2,7 @@ package com.example.overlay.mc
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -12,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Choreographer
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -46,6 +48,8 @@ class McCursorOverlayView(context: Context) : FrameLayout(context) {
     private var hotspotY: Float = 0f
     private var pendingTipX: Float = 0f
     private var pendingTipY: Float = 0f
+    private var boundsWidthPx: Float = context.resources.displayMetrics.widthPixels.coerceAtLeast(1).toFloat()
+    private var boundsHeightPx: Float = context.resources.displayMetrics.heightPixels.coerceAtLeast(1).toFloat()
     private var vsyncUpdateScheduled: Boolean = false
 
     private val vsyncFrameCallback = Choreographer.FrameCallback {
@@ -63,7 +67,36 @@ class McCursorOverlayView(context: Context) : FrameLayout(context) {
         setBackgroundColor(Color.TRANSPARENT)
         arrowView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         addView(arrowView, LayoutParams(boxSizePx, boxSizePx, Gravity.TOP or Gravity.START))
+        refreshDynamicBounds()
         applySizeDp(cursorSizeDp)
+    }
+
+    private fun refreshDynamicBounds() {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { wm.currentWindowMetrics.bounds }.getOrNull()?.let { b ->
+                if (b.width() > 0 && b.height() > 0) {
+                    boundsWidthPx = b.width().toFloat()
+                    boundsHeightPx = b.height().toFloat()
+                    return
+                }
+            }
+        }
+        val dm = context.resources.displayMetrics
+        boundsWidthPx = dm.widthPixels.coerceAtLeast(1).toFloat()
+        boundsHeightPx = dm.heightPixels.coerceAtLeast(1).toFloat()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        refreshDynamicBounds()
+        reposition(hotspotX, hotspotY, immediate = true)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        refreshDynamicBounds()
+        reposition(hotspotX, hotspotY, immediate = true)
     }
 
     fun applySizeDp(sizeDp: Float) {
@@ -88,8 +121,10 @@ class McCursorOverlayView(context: Context) : FrameLayout(context) {
     }
 
     fun reposition(tipX: Float, tipY: Float, immediate: Boolean = false) {
-        val safeX = if (tipX.isFinite()) tipX else hotspotX
-        val safeY = if (tipY.isFinite()) tipY else hotspotY
+        val maxX = (boundsWidthPx - 1f).coerceAtLeast(0f)
+        val maxY = (boundsHeightPx - 1f).coerceAtLeast(0f)
+        val safeX = (if (tipX.isFinite()) tipX else hotspotX).coerceIn(0f, maxX)
+        val safeY = (if (tipY.isFinite()) tipY else hotspotY).coerceIn(0f, maxY)
         hotspotX = safeX
         hotspotY = safeY
         pendingTipX = safeX
@@ -287,6 +322,55 @@ class McTouchInputSurfaceView(
     private var lastSampleTimeMs: Long = 0L
     private var vsyncActive: Boolean = false
     private var leftDragHoldActive: Boolean = false
+    private var pointerCaptureEnabled: Boolean = false
+    private var lastCapturedSampleTimeMs: Long = 0L
+
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+    }
+
+    fun setPointerCaptureEnabled(enabled: Boolean) {
+        pointerCaptureEnabled = enabled
+        isFocusable = enabled
+        isFocusableInTouchMode = enabled
+        if (enabled) {
+            if (isAttachedToWindow && hasWindowFocus()) {
+                requestFocus()
+                requestCaptureSafely()
+            }
+        } else {
+            releaseCaptureSafely()
+            clearFocus()
+        }
+    }
+
+    private fun requestCaptureSafely() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isAttachedToWindow && hasWindowFocus()) {
+            runCatching { requestPointerCapture() }
+        }
+    }
+
+    private fun releaseCaptureSafely() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                if (hasPointerCapture()) {
+                    releasePointerCapture()
+                }
+            }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus && pointerCaptureEnabled) {
+            requestFocus()
+            requestCaptureSafely()
+        } else if (!hasWindowFocus) {
+            releaseCaptureSafely()
+            lastCapturedSampleTimeMs = 0L
+        }
+    }
 
     private val twoFingerWindowRunnable = Runnable {
         gestureClassifier.onTwoFingerWindowExpired()
@@ -347,13 +431,16 @@ class McTouchInputSurfaceView(
             onHoldButton(btn, pressed)
         }
         activePointerId = MotionEvent.INVALID_POINTER_ID
+        lastCapturedSampleTimeMs = 0L
         motionProcessor.reset()
         physicalMouseReader.reset()
         gestureClassifier.reset()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (MouseButtonProtocol.isMouseBackKeyEvent(event)) {
+        val isMouseBack = (event.keyCode == KeyEvent.KEYCODE_BACK && event.isFromSource(InputDevice.SOURCE_MOUSE)) ||
+            MouseButtonProtocol.isMouseBackKeyEvent(event)
+        if (isMouseBack) {
             when (event.action) {
                 KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) {
                     mouseButtonTracker.setButton(McCursorEngine.RIGHT_BUTTON, true) { btn, pressed ->
@@ -379,10 +466,120 @@ class McTouchInputSurfaceView(
     }
 
     override fun onCapturedPointerEvent(event: MotionEvent): Boolean {
-        if (PhysicalMouseDeltaReader.isPhysicalMouseEvent(event)) {
-            return handlePhysicalMouseMotion(event)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_SCROLL -> {
+                val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                if (vScroll.isFinite() && vScroll != 0f) {
+                    onScroll(vScroll)
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                mouseButtonTracker.releaseAll { btn, pressed ->
+                    onHoldButton(btn, pressed)
+                }
+                lastCapturedSampleTimeMs = 0L
+                physicalMouseReader.reset()
+                return true
+            }
+            MotionEvent.ACTION_BUTTON_PRESS -> {
+                val trackerChanged = mouseButtonTracker.update(event.buttonState) { btn, pressed ->
+                    onHoldButton(btn, pressed)
+                }
+                val btn = mapMouseButton(event.actionButton)
+                if (!trackerChanged && btn != 0) {
+                    mouseButtonTracker.setButton(btn, true) { mask, pressed ->
+                        onHoldButton(mask, pressed)
+                    }
+                }
+                return true
+            }
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                val trackerChanged = mouseButtonTracker.update(event.buttonState) { btn, pressed ->
+                    onHoldButton(btn, pressed)
+                }
+                val btn = mapMouseButton(event.actionButton)
+                if (!trackerChanged && btn != 0) {
+                    mouseButtonTracker.setButton(btn, false) { mask, pressed ->
+                        onHoldButton(mask, pressed)
+                    }
+                }
+                return true
+            }
         }
-        return super.onCapturedPointerEvent(event)
+
+        mouseButtonTracker.update(event.buttonState) { btn, pressed ->
+            onHoldButton(btn, pressed)
+        }
+
+        var moved = false
+        for (h in 0 until event.historySize) {
+            val hRelX = event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, 0, h)
+            val hRelY = event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_Y, 0, h)
+            val hAxisX = event.getHistoricalAxisValue(MotionEvent.AXIS_X, 0, h)
+            val hAxisY = event.getHistoricalAxisValue(MotionEvent.AXIS_Y, 0, h)
+            val hdx = when {
+                hRelX.isFinite() && hRelX != 0f -> hRelX
+                hAxisX.isFinite() && hAxisX != 0f -> hAxisX
+                else -> event.getHistoricalX(0, h).takeIf { it.isFinite() } ?: 0f
+            }
+            val hdy = when {
+                hRelY.isFinite() && hRelY != 0f -> hRelY
+                hAxisY.isFinite() && hAxisY != 0f -> hAxisY
+                else -> event.getHistoricalY(0, h).takeIf { it.isFinite() } ?: 0f
+            }
+            val hTime = event.getHistoricalEventTime(h)
+            val dtMs = if (lastCapturedSampleTimeMs > 0L) (hTime - lastCapturedSampleTimeMs).coerceAtLeast(1L).toFloat() else 8f
+            lastCapturedSampleTimeMs = hTime
+            if (hdx != 0f || hdy != 0f) {
+                motionProcessor.pushSample(
+                    rawDxPx = hdx,
+                    rawDyPx = hdy,
+                    dtMs = dtMs,
+                    isVisibleCursorMode = true,
+                    accelerationEnabled = accelerationEnabled,
+                    accelerationStrength = accelerationStrength,
+                    smoothingAmount = smoothingAmount,
+                    isPhysicalMouse = true
+                )
+                moved = true
+            }
+        }
+
+        val relX = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
+        val relY = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+        val axisX = event.getAxisValue(MotionEvent.AXIS_X)
+        val axisY = event.getAxisValue(MotionEvent.AXIS_Y)
+        val dx = when {
+            relX.isFinite() && relX != 0f -> relX
+            axisX.isFinite() && axisX != 0f -> axisX
+            else -> event.x.takeIf { it.isFinite() } ?: 0f
+        }
+        val dy = when {
+            relY.isFinite() && relY != 0f -> relY
+            axisY.isFinite() && axisY != 0f -> axisY
+            else -> event.y.takeIf { it.isFinite() } ?: 0f
+        }
+        val curTime = event.eventTime
+        val dtMs = if (lastCapturedSampleTimeMs > 0L) (curTime - lastCapturedSampleTimeMs).coerceAtLeast(1L).toFloat() else 8f
+        lastCapturedSampleTimeMs = curTime
+        if (dx != 0f || dy != 0f) {
+            motionProcessor.pushSample(
+                rawDxPx = dx,
+                rawDyPx = dy,
+                dtMs = dtMs,
+                isVisibleCursorMode = true,
+                accelerationEnabled = accelerationEnabled,
+                accelerationStrength = accelerationStrength,
+                smoothingAmount = smoothingAmount,
+                isPhysicalMouse = true
+            )
+            moved = true
+        }
+        if (moved) {
+            startVsyncLoop()
+        }
+        return true
     }
 
     fun handlePhysicalMouseMotion(event: MotionEvent): Boolean {
@@ -606,6 +803,7 @@ class McTouchInputSurfaceView(
     }
 
     override fun onDetachedFromWindow() {
+        releaseCaptureSafely()
         resetGestureState()
         mainHandler.removeCallbacksAndMessages(null)
         super.onDetachedFromWindow()
@@ -619,12 +817,17 @@ class McTouchInputSurfaceView(
     }
 
     companion object {
-        fun buildWindowParams(passThrough: Boolean): WindowManager.LayoutParams {
-            var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+        fun buildWindowParams(
+            passThrough: Boolean,
+            enablePointerCapture: Boolean = false
+        ): WindowManager.LayoutParams {
+            var flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-            if (passThrough) {
+            if (passThrough || enablePointerCapture) {
                 flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            }
+            if (!enablePointerCapture) {
+                flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
             }
             return WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
