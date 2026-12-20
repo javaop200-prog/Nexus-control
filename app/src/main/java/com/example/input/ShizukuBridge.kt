@@ -1287,8 +1287,7 @@ class ShizukuBridge(private val context: Context) {
                     eventTime = upTime,
                     pressure = 0f
                 )
-                SystemClock.sleep(EDGE_RECENTER_PAUSE_MS)
-                val reDownTime = maxOf(SystemClock.uptimeMillis(), upTime + EDGE_RECENTER_PAUSE_MS)
+                val reDownTime = upTime + 1L
                 cameraTouchDownTime = reDownTime
                 cameraTouchX = safeAnchorX
                 cameraTouchY = safeAnchorY
@@ -1307,7 +1306,7 @@ class ShizukuBridge(private val context: Context) {
                     cameraTouchDownTime = 0L
                     return@synchronized false
                 }
-                val moveTime = maxOf(SystemClock.uptimeMillis(), reDownTime + 1L)
+                val moveTime = reDownTime + 1L
                 lastCameraTouchEventTime = moveTime
                 cameraTouchX = (safeAnchorX + dx).coerceIn(safeMinX, safeMaxX)
                 cameraTouchY = (safeAnchorY + dy).coerceIn(safeMinY, safeMaxY)

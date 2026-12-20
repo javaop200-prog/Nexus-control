@@ -23,9 +23,11 @@ object KeyEventMetadata {
 
     const val HARDWARE_KEYBOARD_DEVICE_ID = 1
     const val MC_MOUSE_POINTER_ID = 3
-    const val CAMERA_TOUCH_POINTER_ID = 9
+    const val POINTER_ID_CAMERA = 20
+    const val POINTER_ID_VIRTUAL_CURSOR = 21
+    const val CAMERA_TOUCH_POINTER_ID = POINTER_ID_CAMERA
     const val VIRTUAL_TOUCH_POINTER_ID = 8
-    const val MC_TOUCH_LMB_POINTER_ID = 10
+    const val MC_TOUCH_LMB_POINTER_ID = POINTER_ID_VIRTUAL_CURSOR
     const val MAPPED_LMB_POINTER_ID = 11
     const val MAPPED_RMB_POINTER_ID = 12
     const val MAPPED_MMB_POINTER_ID = 13

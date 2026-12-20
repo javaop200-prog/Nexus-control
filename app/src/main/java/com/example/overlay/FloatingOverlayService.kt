@@ -1076,6 +1076,34 @@ class FloatingOverlayService :
         return Pair(bounds.anchorX, bounds.anchorY)
     }
 
+    private fun resolveUnobstructedCameraZonePoint(
+        preferredX: Float,
+        preferredY: Float,
+        minX: Float,
+        maxX: Float,
+        minY: Float,
+        maxY: Float
+    ): Pair<Float, Float> {
+        val startX = preferredX.coerceIn(minX, maxX)
+        val startY = preferredY.coerceIn(minY, maxY)
+        if (!isPointOccludedByOverlay(startX, startY)) {
+            return Pair(startX, startY)
+        }
+        val radii = floatArrayOf(32f, 72f, 128f, 192f)
+        val dirX = floatArrayOf(0f, -1f, 1f, 0f, -0.707f, 0.707f, -0.707f, 0.707f)
+        val dirY = floatArrayOf(-1f, 0f, 0f, 1f, -0.707f, -0.707f, 0.707f, 0.707f)
+        for (r in radii) {
+            for (d in dirX.indices) {
+                val cx = (startX + dirX[d] * r).coerceIn(minX, maxX)
+                val cy = (startY + dirY[d] * r).coerceIn(minY, maxY)
+                if (!isPointOccludedByOverlay(cx, cy)) {
+                    return Pair(cx, cy)
+                }
+            }
+        }
+        return Pair(startX, startY)
+    }
+
     private val rawScreenLocTmp = IntArray(2)
 
     private fun resolveControlRawScreenRect(win: AttachedControlWindow): RectF {
@@ -2682,13 +2710,22 @@ class FloatingOverlayService :
         if (scaledDx == 0f && scaledDy == 0f) return
 
         val (sw, sh) = cachedScreenDimensionsPx()
-        val w = sw.coerceAtLeast(100).toFloat()
-        val h = sh.coerceAtLeast(100).toFloat()
-        val (anchorX, anchorY) = resolveUnobstructedGamePoint(w * 0.72f, h * 0.48f)
-        val minX = (w * 0.35f).coerceAtMost(anchorX)
-        val maxX = (w - 32f).coerceAtLeast(anchorX)
-        val minY = (h * 0.12f).coerceAtLeast(24f).coerceAtMost(anchorY)
-        val maxY = (h * 0.88f).coerceAtLeast(anchorY)
+        val w = sw.coerceAtLeast(200).toFloat()
+        val h = sh.coerceAtLeast(200).toFloat()
+        val minX = minOf(80f, w * 0.25f)
+        val maxX = (w - 80f).coerceAtLeast(minX + 1f)
+        val minY = minOf(80f, h * 0.25f)
+        val maxY = (h - 80f).coerceAtLeast(minY + 1f)
+        val preferredAnchorX = (w * 0.68f).coerceIn(minX, maxX)
+        val preferredAnchorY = (h * 0.35f).coerceIn(minY, maxY)
+        val (anchorX, anchorY) = resolveUnobstructedCameraZonePoint(
+            preferredX = preferredAnchorX,
+            preferredY = preferredAnchorY,
+            minX = minX,
+            maxX = maxX,
+            minY = minY,
+            maxY = maxY
+        )
 
         activeCameraTouchAnchorX = anchorX
         activeCameraTouchAnchorY = anchorY

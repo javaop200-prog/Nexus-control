@@ -445,8 +445,8 @@ class ShizukuInputUserService(
                 )
 
             if (hitBoundary) {
-                // Seamlessly lift (ACTION_UP), pause briefly (10ms), reset to anchor, and resume
-                // with ACTION_DOWN -> ACTION_MOVE for smooth infinite 360-degree camera rotation.
+                // Cleanly lift (ACTION_POINTER_UP / ACTION_UP via VirtualTouchMotionDispatcher) and
+                // immediately re-anchor (ACTION_POINTER_DOWN / ACTION_DOWN) at safeAnchor for infinite 360 turn.
                 val prevDt = if (cameraTouchDownTime > 0L) cameraTouchDownTime else now
                 val upTime = maxOf(now, prevDt, lastCameraTouchEventTime)
                 dispatchCameraTouchLocked(
@@ -458,9 +458,7 @@ class ShizukuInputUserService(
                     pressure = 0f
                 )
 
-                SystemClock.sleep(EDGE_RECENTER_PAUSE_MS)
-
-                val reDownTime = maxOf(SystemClock.uptimeMillis(), upTime + EDGE_RECENTER_PAUSE_MS)
+                val reDownTime = upTime + 1L
                 cameraTouchDownTime = reDownTime
                 cameraTouchX = safeAnchorX
                 cameraTouchY = safeAnchorY
@@ -479,7 +477,7 @@ class ShizukuInputUserService(
                     return@synchronized false
                 }
 
-                val moveTime = maxOf(SystemClock.uptimeMillis(), reDownTime + 1L)
+                val moveTime = reDownTime + 1L
                 lastCameraTouchEventTime = moveTime
                 cameraTouchX = (safeAnchorX + dx).coerceIn(safeMinX, safeMaxX)
                 cameraTouchY = (safeAnchorY + dy).coerceIn(safeMinY, safeMaxY)

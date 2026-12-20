@@ -54,11 +54,14 @@ class VirtualPointerTable {
     fun currentStreamDownTime(): Long = streamDownTime
 
     fun isSlotForbidden(pointerId: Int): Boolean {
-        return pointerId == RESERVED_MA_CAMERA_ID ||
+        if (pointerId == RESERVED_MA_CAMERA_ID ||
             pointerId == RESERVED_MA_CLICK_ID ||
-            pointerId == RESERVED_MC_MOUSE_ID ||
-            pointerId < 0 ||
-            pointerId >= MAX_POINTERS
+            pointerId == RESERVED_MC_MOUSE_ID
+        ) {
+            return true
+        }
+        if (pointerId in 0 until MAX_POINTERS) return false
+        return pointerId != POINTER_ID_CAMERA && pointerId != POINTER_ID_VIRTUAL_CURSOR
     }
 
     fun down(pointerId: Int, x: Float, y: Float, nowMs: Long): DispatchPlan? {
@@ -206,7 +209,7 @@ class VirtualPointerTable {
     }
 
     fun flushAll(nowMs: Long): List<DispatchPlan> {
-        return flushRange(0, MAX_POINTERS - 1, nowMs)
+        return flushRange(0, MAX_POINTER_ID, nowMs)
     }
 
     fun clear() {
@@ -232,6 +235,8 @@ class VirtualPointerTable {
         const val RESERVED_MA_CLICK_ID = 1
         const val RESERVED_MC_MOUSE_ID = KeyEventMetadata.MC_MOUSE_POINTER_ID
         const val VIRTUAL_TOUCH_POINTER_ID = KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID
+        const val POINTER_ID_CAMERA = KeyEventMetadata.POINTER_ID_CAMERA
+        const val POINTER_ID_VIRTUAL_CURSOR = KeyEventMetadata.POINTER_ID_VIRTUAL_CURSOR
         const val CAMERA_TOUCH_POINTER_ID = KeyEventMetadata.CAMERA_TOUCH_POINTER_ID
         const val MC_TOUCH_LMB_POINTER_ID = KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID
         const val MAPPED_LMB_POINTER_ID = KeyEventMetadata.MAPPED_LMB_POINTER_ID
@@ -242,6 +247,7 @@ class VirtualPointerTable {
         const val ACTIVE_TOUCH_MAJOR = 12f
         const val ACTIVE_TOUCH_MINOR = 12f
         const val MAX_POINTERS = 16
+        const val MAX_POINTER_ID = 31
     }
 }
 
@@ -378,7 +384,7 @@ class VirtualTouchMotionDispatcher(
             c.clear()
             c.x = snap.x
             c.y = snap.y
-            c.pressure = VirtualPointerTable.ACTIVE_TOUCH_PRESSURE
+            c.pressure = snap.pressure
             c.size = VirtualPointerTable.ACTIVE_TOUCH_SIZE
             c.touchMajor = VirtualPointerTable.ACTIVE_TOUCH_MAJOR
             c.touchMinor = VirtualPointerTable.ACTIVE_TOUCH_MINOR

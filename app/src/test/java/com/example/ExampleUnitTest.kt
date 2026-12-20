@@ -177,12 +177,19 @@ class ExampleUnitTest {
 
     @Test
     fun cameraCursorUsesDedicatedNonConflictingPointerId() {
-        assertEquals(9, KeyEventMetadata.CAMERA_TOUCH_POINTER_ID)
+        assertEquals(20, KeyEventMetadata.POINTER_ID_CAMERA)
+        assertEquals(21, KeyEventMetadata.POINTER_ID_VIRTUAL_CURSOR)
+        assertEquals(20, KeyEventMetadata.CAMERA_TOUCH_POINTER_ID)
+        assertEquals(21, KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID)
         assertNotEquals(0, KeyEventMetadata.CAMERA_TOUCH_POINTER_ID)
         assertNotEquals(1, KeyEventMetadata.CAMERA_TOUCH_POINTER_ID)
         assertNotEquals(
             KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID,
             KeyEventMetadata.CAMERA_TOUCH_POINTER_ID
+        )
+        assertNotEquals(
+            KeyEventMetadata.CAMERA_TOUCH_POINTER_ID,
+            KeyEventMetadata.MC_TOUCH_LMB_POINTER_ID
         )
     }
 
@@ -936,21 +943,26 @@ class ExampleUnitTest {
         assertEquals(2, rmbDown.action shr MotionEvent.ACTION_POINTER_INDEX_SHIFT)
         assertEquals(3, rmbDown.pointerCount)
 
+        // Camera Cursor (20) + Virtual Cursor (21) compose cleanly while WASD + LMB are active
+        val camDown = table.down(KeyEventMetadata.POINTER_ID_CAMERA, 1300f, 380f, 125L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_DOWN, camDown.action and MotionEvent.ACTION_MASK)
+        assertEquals(4, camDown.pointerCount)
+
+        val mcDown = table.down(KeyEventMetadata.POINTER_ID_VIRTUAL_CURSOR, 800f, 450f, 130L)!!
+        assertEquals(MotionEvent.ACTION_POINTER_DOWN, mcDown.action and MotionEvent.ACTION_MASK)
+        assertEquals(5, mcDown.pointerCount)
+
         // Releasing LMB lifts ONLY pointer index 1 via ACTION_POINTER_UP
         val lmbUp = table.up(KeyEventMetadata.MAPPED_LMB_POINTER_ID, 1500f, 700f, 160L)!!
         assertEquals(MotionEvent.ACTION_POINTER_UP, lmbUp.action and MotionEvent.ACTION_MASK)
         assertEquals(1, lmbUp.action shr MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-        assertEquals(3, lmbUp.pointerCount)
-        assertEquals(2, table.activeCount())
+        assertEquals(5, lmbUp.pointerCount)
+        assertEquals(4, table.activeCount())
 
-        // Releasing RMB lifts index 1, leaving WASD active
-        val rmbUp = table.up(KeyEventMetadata.MAPPED_RMB_POINTER_ID, 1650f, 550f, 170L)!!
-        assertEquals(MotionEvent.ACTION_POINTER_UP, rmbUp.action and MotionEvent.ACTION_MASK)
-        assertEquals(1, table.activeCount())
-
-        // Final release emits ACTION_UP
-        val wasdUp = table.up(KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID, 220f, 600f, 180L)!!
-        assertEquals(MotionEvent.ACTION_UP, wasdUp.action)
+        // Flush all releases remaining pointers including 20 & 21 cleanly down to ACTION_UP
+        val flush = table.flushAll(170L)
+        assertEquals(4, flush.size)
+        assertEquals(MotionEvent.ACTION_UP, flush.last().action)
         assertEquals(0, table.activeCount())
     }
 
