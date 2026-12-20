@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *  - Completely ignores `EV_ABS` touchscreen events so finger touches never feedback into mouse input.
  *  - Parses signed 32-bit hex `REL_X` / `REL_Y` deltas, accumulates until `SYN_REPORT`, and dispatches `(dx, dy)`.
  *  - Parses `BTN_LEFT` / `BTN_MOUSE` -> `LMB (1)` and `BTN_RIGHT` -> `RMB (2)`.
- *  - Emits `"V2_MOUSE: Started"` on startup and the first 3 real mouse lines as `"V2_RAW: $line"`.
+ *  - Emits `"V2_DAEMON_STARTED"` on startup and the first 3 real mouse lines as `"V2_RAW_MOUSE: $line"`.
  */
 class RawMouseDaemon(
     private val onMove: (dx: Int, dy: Int) -> Unit,
@@ -25,6 +25,8 @@ class RawMouseDaemon(
     private var workerThread: Thread? = null
     @Volatile
     private var process: Process? = null
+
+    fun isRunning(): Boolean = running.get()
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -55,7 +57,7 @@ class RawMouseDaemon(
             pb.redirectErrorStream(true)
             val proc = pb.start()
             process = proc
-            onStatus("V2_MOUSE: Started")
+            onStatus("V2_DAEMON_STARTED")
 
             BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
                 while (running.get()) {
@@ -149,7 +151,7 @@ class RawMouseDaemon(
         private fun logRawSampleIfNeeded(line: String, onRawSample: (String) -> Unit) {
             if (rawLinesLogged < MAX_RAW_LOG_LINES) {
                 rawLinesLogged++
-                onRawSample("V2_RAW: $line")
+                onRawSample("V2_RAW_MOUSE: $line")
             }
         }
     }

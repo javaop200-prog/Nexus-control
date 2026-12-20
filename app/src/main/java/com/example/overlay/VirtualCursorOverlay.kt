@@ -59,16 +59,24 @@ class VirtualCursorOverlay(
 
     private val applyFrameRunnable = Runnable {
         postScheduled = false
-        if (isDestroyed) return@Runnable
-        val container = containerView ?: return@Runnable
-        val img = cursorImageView ?: return@Runnable
+        applyFrameNow()
+    }
+
+    private fun applyFrameNow() {
+        if (isDestroyed) return
+        val container = containerView ?: return
+        val img = cursorImageView ?: return
         val targetVis = if (pendingVisible) View.VISIBLE else View.GONE
         if (container.visibility != targetVis) {
             container.visibility = targetVis
         }
+        if (img.visibility != targetVis) {
+            img.visibility = targetVis
+        }
         if (pendingVisible) {
             val maxX = (screenWidthPx - 1).coerceAtLeast(1).toFloat()
             val maxY = (screenHeightPx - 1).coerceAtLeast(1).toFloat()
+            img.alpha = 1f
             img.translationX = pendingX.coerceIn(0f, maxX)
             img.translationY = pendingY.coerceIn(0f, maxY)
         }
@@ -80,9 +88,18 @@ class VirtualCursorOverlay(
         screenHeightPx = screenH.coerceAtLeast(1)
         this.cursorSizeDp = cursorSizeDp.coerceIn(14f, 64f)
 
-        if (containerView != null) {
-            updateSizeInternal(this.cursorSizeDp)
-            return
+        val existing = containerView
+        if (existing != null) {
+            if (existing.isAttachedToWindow) {
+                updateSizeInternal(this.cursorSizeDp)
+                return
+            }
+            // Recover cleanly if a previous re-attach left a detached container reference.
+            containerView = null
+            cursorImageView = null
+            windowParams = null
+            cursorBitmap?.recycle()
+            cursorBitmap = null
         }
 
         val sizePx = dpToCursorPx(this.cursorSizeDp)
@@ -92,16 +109,19 @@ class VirtualCursorOverlay(
         val img = ImageView(context).apply {
             setImageBitmap(bmp)
             scaleType = ImageView.ScaleType.FIT_XY
+            alpha = 1f
+            visibility = if (pendingVisible) View.VISIBLE else View.GONE
             isFocusable = false
             isFocusableInTouchMode = false
             isClickable = false
             isEnabled = false
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            layoutParams = FrameLayout.LayoutParams(sizePx, sizePx)
+            layoutParams = FrameLayout.LayoutParams(sizePx, sizePx, Gravity.TOP or Gravity.START)
         }
 
         val container = FrameLayout(context).apply {
             setBackgroundColor(Color.TRANSPARENT)
+            alpha = 1f
             isFocusable = false
             isFocusableInTouchMode = false
             isClickable = false
@@ -162,13 +182,21 @@ class VirtualCursorOverlay(
         pendingY = y.coerceIn(0f, (screenHeightPx - 1).coerceAtLeast(1).toFloat())
         pendingVisible = true
         attachIfNeeded(screenWidthPx, screenHeightPx, sizeDp)
-        scheduleMainUpdate()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyFrameNow()
+        } else {
+            scheduleMainUpdate()
+        }
     }
 
     fun hide() {
         if (isDestroyed) return
         pendingVisible = false
-        scheduleMainUpdate()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyFrameNow()
+        } else {
+            scheduleMainUpdate()
+        }
     }
 
     fun updatePosition(x: Float, y: Float) {
@@ -203,10 +231,38 @@ class VirtualCursorOverlay(
         if (isDestroyed) return
         val container = containerView ?: return
         val params = windowParams ?: return
-        if (!container.isAttachedToWindow) return
+        if (!container.isAttachedToWindow) {
+            // Re-add cleanly instead of silently ignoring a detached cursor overlay.
+            val reAdded = runCatching {
+                windowManager.addView(container, params)
+                true
+            }.getOrDefault(false)
+            if (!reAdded) {
+                containerView = null
+                cursorImageView = null
+                windowParams = null
+                cursorBitmap?.recycle()
+                cursorBitmap = null
+            } else {
+                applyFrameNow()
+            }
+            return
+        }
         runCatching { windowManager.removeViewImmediate(container) }
             .onFailure { runCatching { windowManager.removeView(container) } }
-        runCatching { windowManager.addView(container, params) }
+        val reAdded = runCatching {
+            windowManager.addView(container, params)
+            true
+        }.getOrDefault(false)
+        if (!reAdded) {
+            containerView = null
+            cursorImageView = null
+            windowParams = null
+            cursorBitmap?.recycle()
+            cursorBitmap = null
+        } else {
+            applyFrameNow()
+        }
     }
 
     fun destroy() {

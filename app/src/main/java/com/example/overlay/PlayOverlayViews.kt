@@ -355,9 +355,11 @@ internal fun resolveEffectiveButtonKeyCode(control: OverlayControl): Int {
         val upper = control.name.trim().uppercase(java.util.Locale.US)
         return when {
             upper == "PRI" || upper == "LMB" || upper == "LB" || upper == "ATK" ||
+                upper.contains("LMB") || upper.contains("PRIMARY") ||
                 upper.contains("ATTACK") || upper == "LEFT CLICK" || upper == "LEFT" ||
                 upper == "HIT" || upper == "MINE" || upper == "BREAK" -> MouseKeyCodes.MOUSE_LMB
             upper == "SEC" || upper == "RMB" || upper == "RB" || upper == "USE" || upper == "PLACE" ||
+                upper.contains("RMB") || upper.contains("SECONDARY") ||
                 upper == "RIGHT CLICK" || upper == "RIGHT" -> MouseKeyCodes.MOUSE_RMB
             else -> control.keyCode
         }

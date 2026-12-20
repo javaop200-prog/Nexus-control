@@ -288,7 +288,7 @@ class ExampleUnitTest {
         }
 
         assertEquals(3, rawLogs.size)
-        assertTrue(rawLogs.all { it.startsWith("V2_RAW: ") && !it.contains("EV_ABS") })
+        assertTrue(rawLogs.all { it.startsWith("V2_RAW_MOUSE: ") && !it.contains("EV_ABS") })
         assertEquals(listOf(-4 to 7), moves)
         assertEquals(
             listOf(

@@ -288,6 +288,13 @@ class InputDispatcher(
     var cursorPositionProvider: (() -> Pair<Float, Float>)? = null
 
     /**
+     * Optional verification callback invoked with actual injection position and boolean result
+     * for mouse clicks (LMB/RMB/MMB).
+     */
+    @Volatile
+    var onMouseButtonInjectResult: ((button: Int, isDown: Boolean, x: Int, y: Int, ok: Boolean) -> Unit)? = null
+
+    /**
      * Optional callback registered by FloatingOverlayService / Sandbox so any button mapped
      * to MouseKeyCodes.TOGGLE_VIRTUAL_CURSOR can toggle the virtual mouse cursor with a single tap.
      */
@@ -1002,14 +1009,45 @@ class InputDispatcher(
                     UnifiedPointerTable.POINTER_ID_CURSOR
                 }
                 val holdMs = if (bypassMinHold) 0L else UnifiedPointerTable.MIN_CLICK_HOLD_MS
-                engine.setPointer(ptrId, targetPoint.first, targetPoint.second, pressed, minHoldMs = holdMs)
+                val tx = targetPoint.first
+                val ty = targetPoint.second
+                val callback = onMouseButtonInjectResult
+                engine.setPointer(
+                    pointerId = ptrId,
+                    x = tx,
+                    y = ty,
+                    pressed = pressed,
+                    minHoldMs = holdMs,
+                    onResult = if (callback != null) {
+                        { ok -> callback(button, pressed, tx.toInt(), ty.toInt(), ok) }
+                    } else {
+                        null
+                    }
+                )
+            } else {
+                onMouseButtonInjectResult?.invoke(
+                    button,
+                    pressed,
+                    targetPoint?.first?.toInt() ?: -1,
+                    targetPoint?.second?.toInt() ?: -1,
+                    false
+                )
             }
         } else if (pressed && !sandboxOnlyMode && canUseA11y) {
             val a11yPt = targetPoint ?: (640f to 360f)
-            ControlAccessibilityService.instance?.dispatchTapAt(
+            val ok = ControlAccessibilityService.instance?.dispatchTapAt(
                 a11yPt.first,
                 a11yPt.second,
                 durationMs = a11yTapDurationMs
+            ) == true
+            onMouseButtonInjectResult?.invoke(button, true, a11yPt.first.toInt(), a11yPt.second.toInt(), ok)
+        } else if (!sandboxOnlyMode) {
+            onMouseButtonInjectResult?.invoke(
+                button,
+                pressed,
+                targetPoint?.first?.toInt() ?: -1,
+                targetPoint?.second?.toInt() ?: -1,
+                false
             )
         }
 

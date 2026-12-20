@@ -273,6 +273,7 @@ class FloatingOverlayService :
 
     private val loggedMouseMoveCount = AtomicInteger(0)
     private val loggedMouseButtonCount = AtomicInteger(0)
+    private var lastLoggedV2ModeState: String? = null
     private var lastObservedCameraLookMode: CameraLookMode? = null
     private var lastObservedCursorMode: CursorMode? = null
     private var lastObservedCursorEnabled: Boolean? = null
@@ -526,6 +527,16 @@ class FloatingOverlayService :
         appContainer.inputDispatcher.unifiedPointerEngine = pointerEngine
         appContainer.inputDispatcher.cursorPositionProvider = { mcCursorX to mcCursorY }
         appContainer.inputDispatcher.mappedMouseButtonPointResolver = ::resolveMappedMouseButtonPoint
+        appContainer.inputDispatcher.onMouseButtonInjectResult = { button, isDown, x, y, ok ->
+            logV2ClickIfNeeded(
+                button = button,
+                isDown = isDown,
+                mode = if (isMcCursorModeActive()) "M-C" else "M-A",
+                x = x,
+                y = y,
+                ok = ok
+            )
+        }
         appContainer.inputDispatcher.onToggleVirtualCursor = {
             postSafe {
                 val next = !settingsFlowState.value.virtualCursorEnabled
@@ -543,6 +554,7 @@ class FloatingOverlayService :
         val requestedEdit = intent?.getBooleanExtra(EXTRA_START_EDIT_MODE, false) ?: false
         loggedMouseMoveCount.set(0)
         loggedMouseButtonCount.set(0)
+        lastLoggedV2ModeState = null
         isMcLmbHeld = false
         isMcRmbHeld = false
         appContainer.shizukuBridge.setMouseInputListener(shizukuMouseInputListener)
@@ -1542,6 +1554,9 @@ class FloatingOverlayService :
             }
             ensureCursorModeToggleOnTop()
             ensureDebugLogButtonOnTop()
+            if (isMcCursorModeActive()) {
+                virtualCursorOverlay?.ensureOnTop()
+            }
             return
         }
 
@@ -1879,9 +1894,16 @@ class FloatingOverlayService :
     }
 
     private fun cycleOverlayInputModeFromButton() {
-        val currentMode = settingsFlowState.value.resolveOverlayInputMode()
-        val nextMode = currentMode.next()
-        applyOverlayInputModeImmediate(mode = nextMode, showToast = true)
+        val settings = settingsFlowState.value
+        val currentMode = settings.resolveOverlayInputMode()
+        // If the cursor system was disabled while sitting on M-C (or M-A), first enable
+        // the displayed mode instead of skipping past M-C straight into M-A.
+        val targetMode = if (!settings.virtualCursorEnabled) {
+            currentMode
+        } else {
+            currentMode.next()
+        }
+        applyOverlayInputModeImmediate(mode = targetMode, showToast = true)
     }
 
     private fun applyOverlayInputModeImmediate(
@@ -1993,19 +2015,34 @@ class FloatingOverlayService :
         return shouldShowVirtualCursor() && settingsFlowState.value.cursorMode == CursorMode.VISIBLE
     }
 
+    private fun logV2ClickIfNeeded(
+        button: Int,
+        isDown: Boolean,
+        mode: String,
+        x: Int,
+        y: Int,
+        ok: Boolean
+    ) {
+        if (loggedMouseButtonCount.getAndIncrement() < 5) {
+            LogBuffer.log("V2_CLICK: btn=$button down=$isDown mode=$mode pos=($x,$y) ok=$ok")
+        }
+    }
+
     private fun syncVirtualMouseWindows() {
         if (isDestroyed) return
         val settings = settingsFlowState.value
         val appContainer = PojavControlApp.from(this).container
         appContainer.inputDispatcher.cameraLookMode = settings.cameraLookMode
 
+        val activeMode = settings.resolveOverlayInputMode()
         cursorModeToggleView?.updateState(
             settings.virtualCursorEnabled,
-            settings.resolveOverlayInputMode()
+            activeMode
         )
 
         val (sw, sh) = cachedScreenDimensionsPx()
-        if (isMcCursorModeActive()) {
+        val cursorVisible = isMcCursorModeActive()
+        if (cursorVisible) {
             unifiedPointerEngine?.releaseCamera()
             mcCursorX = mcCursorX.coerceIn(0f, (sw - 1).coerceAtLeast(1).toFloat())
             mcCursorY = mcCursorY.coerceIn(0f, (sh - 1).coerceAtLeast(1).toFloat())
@@ -2022,6 +2059,12 @@ class FloatingOverlayService :
             isMcRmbHeld = false
             unifiedPointerEngine?.up(KeyEventMetadata.POINTER_ID_CURSOR, mcCursorX, mcCursorY, minHoldMs = 0L)
             virtualCursorOverlay?.hide()
+        }
+
+        val modeStateKey = "${activeMode.badgeLabel}:$cursorVisible"
+        if (modeStateKey != lastLoggedV2ModeState) {
+            lastLoggedV2ModeState = modeStateKey
+            LogBuffer.log("V2_MODE: ${activeMode.badgeLabel} cursorVisible=$cursorVisible")
         }
     }
 
@@ -2054,6 +2097,9 @@ class FloatingOverlayService :
             if (dx == 0 && dy == 0) return
 
             val settings = settingsFlowState.value
+            // Never silently divert M-C mode mouse moves into raw M-A camera drags when cursor is disabled.
+            if (settings.cursorMode == CursorMode.VISIBLE && !settings.virtualCursorEnabled) return
+
             val isMc = isMcCursorModeActive()
             if (loggedMouseMoveCount.getAndIncrement() < 3) {
                 LogBuffer.log("MouseMove: dx=$dx dy=$dy mode=${if (isMc) "M-C" else "M-A"}")
@@ -2090,26 +2136,39 @@ class FloatingOverlayService :
 
         override fun onMouseButton(button: Int, isDown: Boolean) {
             if (isDestroyed || isEditMode || !isHudVisible) return
-            val isMc = isMcCursorModeActive()
-            if (isDown &&
-                (button == MotionEvent.BUTTON_PRIMARY || button == MotionEvent.BUTTON_SECONDARY) &&
-                loggedMouseButtonCount.getAndIncrement() < 5
-            ) {
-                LogBuffer.log("MouseBtn: btn=$button down=$isDown mode=${if (isMc) "M-C" else "M-A"}")
-            }
+            val settings = settingsFlowState.value
+            if (settings.cursorMode == CursorMode.VISIBLE && !settings.virtualCursorEnabled) return
 
+            val isMc = isMcCursorModeActive()
             val appContainer = PermissionGuards.safeAppContainer(this@FloatingOverlayService) ?: return
             if (isMc) {
                 when (button) {
                     MotionEvent.BUTTON_PRIMARY -> {
                         isMcLmbHeld = isDown
-                        unifiedPointerEngine?.setPointer(
-                            pointerId = KeyEventMetadata.POINTER_ID_CURSOR,
-                            x = mcCursorX,
-                            y = mcCursorY,
-                            pressed = isDown,
-                            minHoldMs = UnifiedPointerTable.MIN_CLICK_HOLD_MS
-                        )
+                        val cx = mcCursorX
+                        val cy = mcCursorY
+                        val engine = unifiedPointerEngine
+                        if (engine != null) {
+                            engine.setPointer(
+                                pointerId = KeyEventMetadata.POINTER_ID_CURSOR,
+                                x = cx,
+                                y = cy,
+                                pressed = isDown,
+                                minHoldMs = UnifiedPointerTable.MIN_CLICK_HOLD_MS,
+                                onResult = { ok ->
+                                    logV2ClickIfNeeded(
+                                        button = button,
+                                        isDown = isDown,
+                                        mode = "M-C",
+                                        x = cx.toInt(),
+                                        y = cy.toInt(),
+                                        ok = ok
+                                    )
+                                }
+                            )
+                        } else {
+                            logV2ClickIfNeeded(button, isDown, "M-C", cx.toInt(), cy.toInt(), ok = false)
+                        }
                     }
                     MotionEvent.BUTTON_SECONDARY -> {
                         isMcRmbHeld = isDown
@@ -2121,13 +2180,30 @@ class FloatingOverlayService :
                                 sourceTag = "PhysicalMouse"
                             )
                         } else {
-                            unifiedPointerEngine?.setPointer(
-                                pointerId = KeyEventMetadata.MAPPED_RMB_POINTER_ID,
-                                x = mcCursorX,
-                                y = mcCursorY,
-                                pressed = isDown,
-                                minHoldMs = UnifiedPointerTable.MIN_CLICK_HOLD_MS
-                            )
+                            val cx = mcCursorX
+                            val cy = mcCursorY
+                            val engine = unifiedPointerEngine
+                            if (engine != null) {
+                                engine.setPointer(
+                                    pointerId = KeyEventMetadata.MAPPED_RMB_POINTER_ID,
+                                    x = cx,
+                                    y = cy,
+                                    pressed = isDown,
+                                    minHoldMs = UnifiedPointerTable.MIN_CLICK_HOLD_MS,
+                                    onResult = { ok ->
+                                        logV2ClickIfNeeded(
+                                            button = button,
+                                            isDown = isDown,
+                                            mode = "M-C",
+                                            x = cx.toInt(),
+                                            y = cy.toInt(),
+                                            ok = ok
+                                        )
+                                    }
+                                )
+                            } else {
+                                logV2ClickIfNeeded(button, isDown, "M-C", cx.toInt(), cy.toInt(), ok = false)
+                            }
                         }
                     }
                     MotionEvent.BUTTON_TERTIARY -> {
@@ -2891,6 +2967,7 @@ class FloatingOverlayService :
         if (appContainer != null) {
             val dispatcher = appContainer.inputDispatcher
             dispatcher.mappedMouseButtonPointResolver = null
+            dispatcher.onMouseButtonInjectResult = null
             dispatcher.unifiedPointerEngine = null
             dispatcher.cursorPositionProvider = null
             dispatcher.onToggleVirtualCursor = null

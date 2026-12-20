@@ -230,14 +230,16 @@ class UnifiedPointerEngine(
         x: Float,
         y: Float,
         pressed: Boolean,
-        minHoldMs: Long = UnifiedPointerTable.MIN_CLICK_HOLD_MS
+        minHoldMs: Long = UnifiedPointerTable.MIN_CLICK_HOLD_MS,
+        onResult: ((Boolean) -> Unit)? = null
     ) {
         handler.post {
-            if (pressed) {
+            val ok = if (pressed) {
                 downOnThread(pointerId, x, y)
             } else {
                 upOnThread(pointerId, x, y, minHoldMs)
             }
+            onResult?.invoke(ok)
         }
     }
 
@@ -332,21 +334,23 @@ class UnifiedPointerEngine(
         }
     }
 
-    private fun downOnThread(pointerId: Int, x: Float, y: Float) {
+    private fun downOnThread(pointerId: Int, x: Float, y: Float): Boolean {
         pendingReleaseRunnables.remove(pointerId)?.let {
             handler.removeCallbacks(it)
             // Flush prior delayed release before starting fresh tap so games see a clean UP+DOWN edge.
             upNowOnThread(pointerId, x, y)
         }
         val now = SystemClock.uptimeMillis()
-        val ev = table.down(pointerId, x, y, now) ?: return
-        try {
-            if (shizukuBridge.injectBinderInputEvent(ev)) {
+        val ev = table.down(pointerId, x, y, now) ?: return false
+        return try {
+            val ok = shizukuBridge.injectBinderInputEvent(ev)
+            if (ok) {
                 downUptimeMs.putIfAbsent(pointerId, now)
             } else {
                 // Keep state synced if first inject failed
                 table.up(pointerId, x, y, now)?.recycle()
             }
+            ok
         } finally {
             ev.recycle()
         }
@@ -361,7 +365,7 @@ class UnifiedPointerEngine(
         }
     }
 
-    private fun upOnThread(pointerId: Int, x: Float, y: Float, minHoldMs: Long) {
+    private fun upOnThread(pointerId: Int, x: Float, y: Float, minHoldMs: Long): Boolean {
         val downAt = downUptimeMs[pointerId]
         val now = SystemClock.uptimeMillis()
         val elapsed = if (downAt != null) now - downAt else minHoldMs
@@ -375,16 +379,17 @@ class UnifiedPointerEngine(
             }
             pendingReleaseRunnables[pointerId] = delayed
             handler.postDelayed(delayed, remaining)
+            return true
         } else {
             pendingReleaseRunnables.remove(pointerId)?.let { handler.removeCallbacks(it) }
-            upNowOnThread(pointerId, x, y)
+            return upNowOnThread(pointerId, x, y)
         }
     }
 
-    private fun upNowOnThread(pointerId: Int, x: Float, y: Float) {
+    private fun upNowOnThread(pointerId: Int, x: Float, y: Float): Boolean {
         downUptimeMs.remove(pointerId)
-        val ev = table.up(pointerId, x, y, SystemClock.uptimeMillis()) ?: return
-        try {
+        val ev = table.up(pointerId, x, y, SystemClock.uptimeMillis()) ?: return false
+        return try {
             shizukuBridge.injectBinderInputEvent(ev)
         } finally {
             ev.recycle()

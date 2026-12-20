@@ -601,6 +601,15 @@ class ShizukuBridge(private val context: Context) {
         val alive = isUserServiceAlive()
         if (alive) {
             setVirtualKeyboardEnabled(enableVirtualKeyboard)
+            // Guarantee AIDL mouse callback is registered whenever FloatingOverlayService starts/restarts.
+            if (mouseInputListener != null) {
+                val svc = remoteService
+                if (svc != null) {
+                    bridgeScope.launch {
+                        runCatching { svc.setMouseCallback(remoteMouseCallback) }
+                    }
+                }
+            }
         } else {
             bridgeScope.launch { refreshStatus() }
         }
