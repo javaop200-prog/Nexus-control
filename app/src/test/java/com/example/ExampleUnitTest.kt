@@ -8,9 +8,9 @@ import com.example.data.ProfileJsonSerializer
 import com.example.input.InputDispatcher
 import com.example.input.KeyEventMetadata
 import com.example.input.MonitorMotionTracker
-import com.example.input.RawMouseDaemon
-import com.example.input.UnifiedPointerEngine
-import com.example.input.UnifiedPointerTable
+import com.example.input.NexusInputCapture
+import com.example.input.NexusPointerTable
+import com.example.input.NexusTouchEngine
 import com.example.input.executeMacroSequence
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -176,6 +176,7 @@ class ExampleUnitTest {
     @Test
     fun cameraAndCursorUseDedicatedNonConflictingPointerIds() {
         assertEquals(20, KeyEventMetadata.POINTER_ID_CAMERA)
+        assertEquals(21, KeyEventMetadata.POINTER_ID_VIRTUAL_CURSOR)
         assertEquals(21, KeyEventMetadata.POINTER_ID_CURSOR)
         assertEquals(8, KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID)
         assertEquals(11, KeyEventMetadata.MAPPED_LMB_POINTER_ID)
@@ -197,7 +198,7 @@ class ExampleUnitTest {
 
     @Test
     fun cameraBoundsUse80PxEdgeMarginsAndRightHalfAnchor() {
-        val bounds = UnifiedPointerEngine.computeCameraBounds(screenWidthPx = 2000, screenHeightPx = 1000)
+        val bounds = NexusTouchEngine.computeCameraBounds(screenWidthPx = 2000, screenHeightPx = 1000)
         assertEquals(1360f, bounds.anchorX, 1f)
         assertEquals(350f, bounds.anchorY, 1f)
         assertEquals(80f, bounds.minX, 0.5f)
@@ -258,7 +259,7 @@ class ExampleUnitTest {
     }
 
     private fun encodeInputEvent(is64Bit: Boolean, type: Int, code: Int, value: Int): ByteBuffer {
-        val size = if (is64Bit) RawMouseDaemon.PACKET_SIZE_64 else RawMouseDaemon.PACKET_SIZE_32
+        val size = if (is64Bit) NexusInputCapture.PACKET_SIZE_64 else NexusInputCapture.PACKET_SIZE_32
         val typeOff = if (is64Bit) 16 else 8
         val codeOff = if (is64Bit) 18 else 10
         val valOff = if (is64Bit) 20 else 12
@@ -270,25 +271,47 @@ class ExampleUnitTest {
     }
 
     @Test
+    fun parseMouseEventNodesFiltersProcBusInputDevicesCorrectly() {
+        val proc = """
+            I: Bus=0018 Vendor=0001 Product=0002 Version=0001
+            N: Name="goodix_ts"
+            H: Handlers=event1
+
+            I: Bus=0003 Vendor=046d Product=c077 Version=0111
+            N: Name="Logitech USB Optical Mouse"
+            H: Handlers=mouse0 event4
+
+            I: Bus=0003 Vendor=0001 Product=0001 Version=0100
+            N: Name="AT Translated Set 2 keyboard"
+            H: Handlers=sysrq kbd event0
+
+            I: Bus=0005 Vendor=1234 Product=5678 Version=0100
+            N: Name="Bluetooth Mouse"
+            H: Handlers=mouse1 event7
+        """.trimIndent()
+        assertEquals(listOf("event4", "event7"), NexusInputCapture.parseMouseEventNodes(proc))
+    }
+
+    @Test
     fun binaryInputEventParser64BitIgnoresEvAbsAndAccumulatesMouseDeltas() {
-        val parser = RawMouseDaemon.BinaryInputEventParser(is64Bit = true)
+        val parser = NexusInputCapture.BinaryInputEventParser(is64Bit = true)
         assertEquals(24, parser.packetSize)
         val rawLogs = mutableListOf<String>()
         val moves = mutableListOf<Pair<Int, Int>>()
         val buttons = mutableListOf<Pair<Int, Boolean>>()
 
         val packets = listOf(
-            encodeInputEvent(true, RawMouseDaemon.EV_ABS, 53, 1024),
-            encodeInputEvent(true, RawMouseDaemon.EV_ABS, 54, 512),
-            encodeInputEvent(true, RawMouseDaemon.EV_REL, RawMouseDaemon.REL_X, -3),
-            encodeInputEvent(true, RawMouseDaemon.EV_REL, RawMouseDaemon.REL_X, -1),
-            encodeInputEvent(true, RawMouseDaemon.EV_REL, RawMouseDaemon.REL_Y, 7),
-            encodeInputEvent(true, RawMouseDaemon.EV_SYN, RawMouseDaemon.SYN_REPORT, 0),
-            encodeInputEvent(true, RawMouseDaemon.EV_KEY, RawMouseDaemon.BTN_LEFT, 1),
-            encodeInputEvent(true, RawMouseDaemon.EV_KEY, RawMouseDaemon.BTN_LEFT, 2), // autorepeat ignored
-            encodeInputEvent(true, RawMouseDaemon.EV_KEY, RawMouseDaemon.BTN_LEFT, 0),
-            encodeInputEvent(true, RawMouseDaemon.EV_KEY, RawMouseDaemon.BTN_RIGHT, 1),
-            encodeInputEvent(true, RawMouseDaemon.EV_KEY, RawMouseDaemon.BTN_RIGHT, 0)
+            encodeInputEvent(true, NexusInputCapture.EV_ABS, 53, 1024),
+            encodeInputEvent(true, NexusInputCapture.EV_ABS, 54, 512),
+            encodeInputEvent(true, NexusInputCapture.EV_REL, NexusInputCapture.REL_X, -3),
+            encodeInputEvent(true, NexusInputCapture.EV_REL, NexusInputCapture.REL_X, -1),
+            encodeInputEvent(true, NexusInputCapture.EV_REL, NexusInputCapture.REL_Y, 7),
+            encodeInputEvent(true, NexusInputCapture.EV_SYN, NexusInputCapture.SYN_REPORT, 0),
+            encodeInputEvent(true, NexusInputCapture.EV_KEY, NexusInputCapture.BTN_LEFT, 1),
+            encodeInputEvent(true, NexusInputCapture.EV_KEY, NexusInputCapture.BTN_LEFT, 2), // autorepeat ignored
+            encodeInputEvent(true, NexusInputCapture.EV_KEY, NexusInputCapture.BTN_LEFT, 0),
+            encodeInputEvent(true, NexusInputCapture.EV_KEY, NexusInputCapture.BTN_RIGHT, 1),
+            encodeInputEvent(true, NexusInputCapture.EV_KEY, NexusInputCapture.BTN_RIGHT, 0)
         )
 
         for (pkt in packets) {
@@ -480,18 +503,23 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun unifiedPointerTableValidatesIdsAndConstantsOnJvm() {
-        assertFalse(UnifiedPointerTable.isValidPointerId(-1))
-        assertFalse(UnifiedPointerTable.isValidPointerId(16))
-        assertFalse(UnifiedPointerTable.isValidPointerId(19))
-        assertFalse(UnifiedPointerTable.isValidPointerId(22))
-        assertTrue(UnifiedPointerTable.isValidPointerId(0))
-        assertTrue(UnifiedPointerTable.isValidPointerId(15))
-        assertTrue(UnifiedPointerTable.isValidPointerId(UnifiedPointerTable.POINTER_ID_CAMERA))
-        assertTrue(UnifiedPointerTable.isValidPointerId(UnifiedPointerTable.POINTER_ID_CURSOR))
-        assertEquals(0.1f, UnifiedPointerTable.ACTIVE_TOUCH_SIZE, 0.0001f)
-        assertEquals(1.0f, UnifiedPointerTable.ACTIVE_TOUCH_PRESSURE, 0.0001f)
-        assertEquals(40L, UnifiedPointerTable.MIN_CLICK_HOLD_MS)
+    fun nexusPointerTableValidatesIdsAndConstantsOnJvm() {
+        assertFalse(NexusPointerTable.isValidPointerId(-1))
+        assertFalse(NexusPointerTable.isValidPointerId(16))
+        assertFalse(NexusPointerTable.isValidPointerId(19))
+        assertFalse(NexusPointerTable.isValidPointerId(22))
+        assertTrue(NexusPointerTable.isValidPointerId(0))
+        assertTrue(NexusPointerTable.isValidPointerId(15))
+        assertTrue(NexusPointerTable.isValidPointerId(NexusPointerTable.POINTER_ID_CAMERA))
+        assertTrue(NexusPointerTable.isValidPointerId(NexusPointerTable.POINTER_ID_VIRTUAL_CURSOR))
+        assertEquals(20, NexusPointerTable.POINTER_ID_CAMERA)
+        assertEquals(21, NexusPointerTable.POINTER_ID_VIRTUAL_CURSOR)
+        assertEquals(0.1f, NexusPointerTable.ACTIVE_TOUCH_SIZE, 0.0001f)
+        assertEquals(1.0f, NexusPointerTable.ACTIVE_TOUCH_PRESSURE, 0.0001f)
+        assertEquals(40L, NexusPointerTable.MIN_CLICK_HOLD_MS)
+        assertTrue(MonitorMotionTracker.isInjectedNexusPointerId(20))
+        assertTrue(MonitorMotionTracker.isInjectedNexusPointerId(21))
+        assertFalse(MonitorMotionTracker.isInjectedNexusPointerId(0))
     }
 
     @Test
@@ -726,17 +754,17 @@ class ExampleUnitTest {
 
     @Test
     fun binaryInputEventParser32BitAndMonitorMotionTrackerWorkAccurately() {
-        val parser32 = RawMouseDaemon.BinaryInputEventParser(is64Bit = false)
+        val parser32 = NexusInputCapture.BinaryInputEventParser(is64Bit = false)
         assertEquals(16, parser32.packetSize)
         val moves32 = mutableListOf<Pair<Int, Int>>()
         val buttons32 = mutableListOf<Pair<Int, Boolean>>()
 
         val packets32 = listOf(
-            encodeInputEvent(false, RawMouseDaemon.EV_REL, RawMouseDaemon.REL_X, 10),
-            encodeInputEvent(false, RawMouseDaemon.EV_REL, RawMouseDaemon.REL_Y, -10),
-            encodeInputEvent(false, RawMouseDaemon.EV_SYN, RawMouseDaemon.SYN_REPORT, 0),
-            encodeInputEvent(false, RawMouseDaemon.EV_KEY, RawMouseDaemon.BTN_LEFT, 1),
-            encodeInputEvent(false, RawMouseDaemon.EV_KEY, RawMouseDaemon.BTN_LEFT, 0)
+            encodeInputEvent(false, NexusInputCapture.EV_REL, NexusInputCapture.REL_X, 10),
+            encodeInputEvent(false, NexusInputCapture.EV_REL, NexusInputCapture.REL_Y, -10),
+            encodeInputEvent(false, NexusInputCapture.EV_SYN, NexusInputCapture.SYN_REPORT, 0),
+            encodeInputEvent(false, NexusInputCapture.EV_KEY, NexusInputCapture.BTN_LEFT, 1),
+            encodeInputEvent(false, NexusInputCapture.EV_KEY, NexusInputCapture.BTN_LEFT, 0)
         )
         for (pkt in packets32) {
             parser32.feedPacket(
@@ -770,7 +798,7 @@ class ExampleUnitTest {
         tracker.feed(MotionEvent.ACTION_UP, 105f, 205f, 0f, 0f, 0, rawLogs::add, { dx, dy -> monMoves.add(dx to dy) }, { b, d -> monButtons.add(b to d) })
 
         assertEquals(3, rawLogs.size)
-        assertTrue(rawLogs.all { it.startsWith("V2_RAW_MOUSE: mon ") })
+        assertTrue(rawLogs.all { it.startsWith("CORE_RAW: mon ") })
         assertEquals(listOf(1 to 1, 5 to -4), monMoves)
         assertEquals(
             listOf(

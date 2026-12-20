@@ -10,16 +10,18 @@ import android.view.MotionEvent
 import java.util.LinkedHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 /**
- * Pure, JVM-testable active pointer table that builds a SINGLE combined multi-touch
- * [MotionEvent] (`SOURCE_TOUCHSCREEN`, `TOOL_TYPE_FINGER`, `pressure = 1.0f`, `size = 0.1f`,
- * `buttonState = 0`) across all concurrent virtual fingers:
- *  - IDs `0..15`: Keyboard/WASD/Mapped LMB-RMB controls
- *  - ID `20` ([POINTER_ID_CAMERA]): M-A Camera Look
- *  - ID `21` ([POINTER_ID_CURSOR]): M-C Virtual Cursor clicks & drags
+ * Layer 2 pure, JVM-testable active pointer table that combines ALL concurrent touchscreen
+ * pointers into ONE unified multi-touch [MotionEvent] (`SOURCE_TOUCHSCREEN`, `TOOL_TYPE_FINGER`,
+ * `pressure = 1.0f`, `size = 0.1f`, `buttonState = 0`):
+ *  - IDs `0..15`: Keyboard keys, WASD joystick, and mapped LMB/RMB/MMB (`11`, `12`, `13`).
+ *  - ID `20` ([POINTER_ID_CAMERA]): Exclusive to `M-A` Camera Look.
+ *  - ID `21` ([POINTER_ID_VIRTUAL_CURSOR]): Exclusive to `M-C` Virtual Cursor (never shares ID `0`
+ *    or keyboard/WASD IDs — preserving the isolated pointer ID fix that made Roblox work).
  */
-class UnifiedPointerTable {
+class NexusPointerTable {
 
     private data class ActivePointer(
         val id: Int,
@@ -175,7 +177,7 @@ class UnifiedPointerTable {
     companion object {
         const val MAX_STANDARD_POINTER_ID = 15
         const val POINTER_ID_CAMERA = 20
-        const val POINTER_ID_CURSOR = 21
+        const val POINTER_ID_VIRTUAL_CURSOR = 21
         const val MAX_CONCURRENT_POINTERS = 18
         const val ACTIVE_TOUCH_PRESSURE = 1.0f
         const val ACTIVE_TOUCH_SIZE = 0.1f
@@ -185,31 +187,47 @@ class UnifiedPointerTable {
         fun isValidPointerId(pointerId: Int): Boolean {
             return (pointerId in 0..MAX_STANDARD_POINTER_ID) ||
                 pointerId == POINTER_ID_CAMERA ||
-                pointerId == POINTER_ID_CURSOR
+                pointerId == POINTER_ID_VIRTUAL_CURSOR
         }
     }
 }
 
 /**
- * Thread-safe multi-touch injection engine running on a dedicated high-priority [HandlerThread].
- * Routes all touchscreen interactions (`0..15`, `20`, `21`) through ONE synchronized [UnifiedPointerTable]
- * and injects every combined [MotionEvent] asynchronously via [ShizukuBridge.injectBinderInputEvent].
+ * Layer 2: Single unified multi-touch & hybrid virtual-cursor engine running on a dedicated
+ * high-priority [HandlerThread] (`nexus-touch-engine`).
+ *
+ * - Strictly routes ALL touchscreen interactions (`0..15`, `20`, `21`) through ONE synchronized
+ *   [NexusPointerTable] injected via [ShizukuBridge.injectBinderInputEvent]
+ *   (`INJECT_INPUT_EVENT_MODE_ASYNC`, always `event.recycle()` in `finally`).
+ * - Restores early-Neon (`e8bb1e8` / `824d0ee` / `fddd05a`) cursor isolation:
+ *   * Hover in `M-C` mode emits `ACTION_HOVER_ENTER` -> throttled `ACTION_HOVER_MOVE` (~16ms)
+ *     strictly with `SOURCE_MOUSE`, `TOOL_TYPE_MOUSE`, **`PointerProperties.id = 21`**,
+ *     and `buttonState = 0` — never stray touchscreen drags.
+ *   * Pressing LMB in `M-C` mode pauses hover (`ACTION_HOVER_EXIT`), injects touchscreen
+ *     `ACTION_DOWN`/`ACTION_POINTER_DOWN` -> `ACTION_MOVE` -> `ACTION_POINTER_UP`/`ACTION_UP`
+ *     under **`POINTER_ID_VIRTUAL_CURSOR = 21`** (minimum `40ms` hold on quick clicks), then
+ *     resumes `ACTION_HOVER_MOVE` at `(cursorX, cursorY)`.
+ *   * Camera look in `M-A` mode uses exclusive **`POINTER_ID_CAMERA = 20`** anchored at
+ *     `(68% W, 35% H)` with clean lift & re-anchor within `80px` of any screen edge.
  */
-class UnifiedPointerEngine(
+class NexusTouchEngine(
     private val shizukuBridge: ShizukuBridge
 ) {
     private val pointerThread = HandlerThread(
-        "v2-unified-pointer",
+        "nexus-touch-engine",
         Process.THREAD_PRIORITY_URGENT_DISPLAY
     ).apply { start() }
 
     private val handler = Handler(pointerThread.looper)
-    private val table = UnifiedPointerTable()
+    private val table = NexusPointerTable()
 
-    // Tracked exclusively on pointerThread
+    // Confined exclusively to pointerThread
     private val downUptimeMs = HashMap<Int, Long>(8)
     private val pendingReleaseRunnables = HashMap<Int, Runnable>(8)
     private var lastHoverTimeMs: Long = 0L
+    private var hoverActive: Boolean = false
+    private var lastHoverX: Float = 0f
+    private var lastHoverY: Float = 0f
 
     private val cameraIdleReleaseRunnable = Runnable {
         releaseCameraOnThread()
@@ -217,7 +235,7 @@ class UnifiedPointerEngine(
 
     private val hoverProp = arrayOf(
         MotionEvent.PointerProperties().apply {
-            id = 0
+            id = NexusPointerTable.POINTER_ID_VIRTUAL_CURSOR
             toolType = MotionEvent.TOOL_TYPE_MOUSE
         }
     )
@@ -233,21 +251,23 @@ class UnifiedPointerEngine(
         x: Float,
         y: Float,
         pressed: Boolean,
-        minHoldMs: Long = UnifiedPointerTable.MIN_CLICK_HOLD_MS,
+        minHoldMs: Long = NexusPointerTable.MIN_CLICK_HOLD_MS,
         onResult: ((Boolean) -> Unit)? = null
     ) {
         handler.post {
+            if (pointerId == NexusPointerTable.POINTER_ID_VIRTUAL_CURSOR && pressed) {
+                emitHoverExitIfActiveOnThread()
+            }
             val ok = if (pressed) {
                 downOnThread(pointerId, x, y)
             } else {
                 upOnThread(pointerId, x, y, minHoldMs)
             }
+            if (pointerId == NexusPointerTable.POINTER_ID_VIRTUAL_CURSOR && !pressed && !table.isActive(pointerId)) {
+                emitHoverOnThread(x, y, force = true)
+            }
             onResult?.invoke(ok)
         }
-    }
-
-    fun down(pointerId: Int, x: Float, y: Float) {
-        handler.post { downOnThread(pointerId, x, y) }
     }
 
     fun move(pointerId: Int, x: Float, y: Float) {
@@ -258,16 +278,13 @@ class UnifiedPointerEngine(
         pointerId: Int,
         x: Float,
         y: Float,
-        minHoldMs: Long = UnifiedPointerTable.MIN_CLICK_HOLD_MS
+        minHoldMs: Long = NexusPointerTable.MIN_CLICK_HOLD_MS
     ) {
-        handler.post { upOnThread(pointerId, x, y, minHoldMs) }
-    }
-
-    fun tap(pointerId: Int, x: Float, y: Float, holdMs: Long = 45L) {
-        val safeHold = holdMs.coerceAtLeast(UnifiedPointerTable.MIN_CLICK_HOLD_MS)
         handler.post {
-            downOnThread(pointerId, x, y)
-            upOnThread(pointerId, x, y, minHoldMs = safeHold)
+            upOnThread(pointerId, x, y, minHoldMs)
+            if (pointerId == NexusPointerTable.POINTER_ID_VIRTUAL_CURSOR && !table.isActive(pointerId)) {
+                emitHoverOnThread(x, y, force = true)
+            }
         }
     }
 
@@ -291,46 +308,16 @@ class UnifiedPointerEngine(
     fun dispatchMouseHover(x: Float, y: Float) {
         if (!x.isFinite() || !y.isFinite()) return
         handler.post {
-            if (table.isActive(UnifiedPointerTable.POINTER_ID_CURSOR)) return@post
-            val now = SystemClock.uptimeMillis()
-            if (now - lastHoverTimeMs < HOVER_THROTTLE_MS) return@post
-            lastHoverTimeMs = now
-
-            hoverCoord[0].clear()
-            hoverCoord[0].x = x
-            hoverCoord[0].y = y
-            hoverCoord[0].pressure = 0f
-            hoverCoord[0].size = 0f
-
-            val event = MotionEvent.obtain(
-                now,
-                now,
-                MotionEvent.ACTION_HOVER_MOVE,
-                1,
-                hoverProp,
-                hoverCoord,
-                0,
-                0, // buttonState = 0
-                1f,
-                1f,
-                0,
-                0,
-                InputDevice.SOURCE_MOUSE,
-                0
-            )
-            try {
-                shizukuBridge.injectBinderInputEvent(event)
-            } finally {
-                event.recycle()
-            }
+            if (table.isActive(NexusPointerTable.POINTER_ID_VIRTUAL_CURSOR)) return@post
+            emitHoverOnThread(x, y, force = false)
         }
     }
 
-    fun releaseAll() {
+    fun releaseAllPointers() {
         handler.post { releaseAllOnThread() }
     }
 
-    fun releaseAllAndAwait(timeoutMs: Long = 150L) {
+    fun releaseAllPointersAndAwait(timeoutMs: Long = 150L) {
         if (Looper.myLooper() == pointerThread.looper) {
             releaseAllOnThread()
             return
@@ -355,10 +342,107 @@ class UnifiedPointerEngine(
         }
     }
 
+    private fun emitHoverOnThread(x: Float, y: Float, force: Boolean) {
+        val now = SystemClock.uptimeMillis()
+        if (!force && now - lastHoverTimeMs < HOVER_THROTTLE_MS) return
+        lastHoverTimeMs = now
+        lastHoverX = x
+        lastHoverY = y
+
+        hoverProp[0].id = NexusPointerTable.POINTER_ID_VIRTUAL_CURSOR
+        hoverProp[0].toolType = MotionEvent.TOOL_TYPE_MOUSE
+        hoverCoord[0].clear()
+        hoverCoord[0].x = x
+        hoverCoord[0].y = y
+        hoverCoord[0].pressure = 0f
+        hoverCoord[0].size = 0f
+
+        if (!hoverActive) {
+            val enterEv = MotionEvent.obtain(
+                now,
+                now,
+                MotionEvent.ACTION_HOVER_ENTER,
+                1,
+                hoverProp,
+                hoverCoord,
+                0,
+                0, // buttonState = 0
+                1f,
+                1f,
+                0,
+                0,
+                InputDevice.SOURCE_MOUSE,
+                0
+            )
+            try {
+                if (shizukuBridge.injectBinderInputEvent(enterEv)) {
+                    hoverActive = true
+                }
+            } finally {
+                enterEv.recycle()
+            }
+        }
+
+        val moveEv = MotionEvent.obtain(
+            now,
+            now + if (hoverActive) 0L else 1L,
+            MotionEvent.ACTION_HOVER_MOVE,
+            1,
+            hoverProp,
+            hoverCoord,
+            0,
+            0, // buttonState = 0
+            1f,
+            1f,
+            0,
+            0,
+            InputDevice.SOURCE_MOUSE,
+            0
+        )
+        try {
+            shizukuBridge.injectBinderInputEvent(moveEv)
+        } finally {
+            moveEv.recycle()
+        }
+    }
+
+    private fun emitHoverExitIfActiveOnThread() {
+        if (!hoverActive) return
+        hoverActive = false
+        val now = SystemClock.uptimeMillis()
+        hoverProp[0].id = NexusPointerTable.POINTER_ID_VIRTUAL_CURSOR
+        hoverProp[0].toolType = MotionEvent.TOOL_TYPE_MOUSE
+        hoverCoord[0].clear()
+        hoverCoord[0].x = lastHoverX
+        hoverCoord[0].y = lastHoverY
+        hoverCoord[0].pressure = 0f
+        hoverCoord[0].size = 0f
+        val exitEv = MotionEvent.obtain(
+            now,
+            now,
+            MotionEvent.ACTION_HOVER_EXIT,
+            1,
+            hoverProp,
+            hoverCoord,
+            0,
+            0,
+            1f,
+            1f,
+            0,
+            0,
+            InputDevice.SOURCE_MOUSE,
+            0
+        )
+        try {
+            shizukuBridge.injectBinderInputEvent(exitEv)
+        } finally {
+            exitEv.recycle()
+        }
+    }
+
     private fun downOnThread(pointerId: Int, x: Float, y: Float): Boolean {
         pendingReleaseRunnables.remove(pointerId)?.let {
             handler.removeCallbacks(it)
-            // Flush prior delayed release at its own position before starting a fresh tap.
             val prevPos = table.currentPosition(pointerId)
             upNowOnThread(pointerId, prevPos?.first ?: x, prevPos?.second ?: y)
         }
@@ -369,7 +453,6 @@ class UnifiedPointerEngine(
             if (ok) {
                 downUptimeMs.putIfAbsent(pointerId, now)
             } else {
-                // Keep state synced if first inject failed
                 table.up(pointerId, x, y, now)?.recycle()
             }
             ok
@@ -397,15 +480,19 @@ class UnifiedPointerEngine(
             val delayed = Runnable {
                 pendingReleaseRunnables.remove(pointerId)
                 val pos = table.currentPosition(pointerId)
-                upNowOnThread(pointerId, pos?.first ?: x, pos?.second ?: y)
+                val ux = pos?.first ?: x
+                val uy = pos?.second ?: y
+                upNowOnThread(pointerId, ux, uy)
+                if (pointerId == NexusPointerTable.POINTER_ID_VIRTUAL_CURSOR && !table.isActive(pointerId)) {
+                    emitHoverOnThread(ux, uy, force = true)
+                }
             }
             pendingReleaseRunnables[pointerId] = delayed
             handler.postDelayed(delayed, remaining)
             return true
-        } else {
-            pendingReleaseRunnables.remove(pointerId)?.let { handler.removeCallbacks(it) }
-            return upNowOnThread(pointerId, x, y)
         }
+        pendingReleaseRunnables.remove(pointerId)?.let { handler.removeCallbacks(it) }
+        return upNowOnThread(pointerId, x, y)
     }
 
     private fun upNowOnThread(pointerId: Int, x: Float, y: Float): Boolean {
@@ -437,31 +524,30 @@ class UnifiedPointerEngine(
         val ax = anchor.first.coerceIn(bounds.minX, bounds.maxX)
         val ay = anchor.second.coerceIn(bounds.minY, bounds.maxY)
 
-        if (!table.isActive(UnifiedPointerTable.POINTER_ID_CAMERA)) {
-            downOnThread(UnifiedPointerTable.POINTER_ID_CAMERA, ax, ay)
+        if (!table.isActive(NexusPointerTable.POINTER_ID_CAMERA)) {
+            downOnThread(NexusPointerTable.POINTER_ID_CAMERA, ax, ay)
         }
 
-        val current = table.currentPosition(UnifiedPointerTable.POINTER_ID_CAMERA) ?: (ax to ay)
+        val current = table.currentPosition(NexusPointerTable.POINTER_ID_CAMERA) ?: (ax to ay)
         val candidateX = current.first + dx
         val candidateY = current.second + dy
-        val atAnchor = kotlin.math.abs(current.first - ax) < 0.5f &&
-            kotlin.math.abs(current.second - ay) < 0.5f
+        val atAnchor = abs(current.first - ax) < 0.5f && abs(current.second - ay) < 0.5f
         val hitEdge = !atAnchor && (
             candidateX < bounds.minX || candidateX > bounds.maxX ||
                 candidateY < bounds.minY || candidateY > bounds.maxY
             )
 
         if (hitEdge) {
-            upNowOnThread(UnifiedPointerTable.POINTER_ID_CAMERA, current.first, current.second)
-            downOnThread(UnifiedPointerTable.POINTER_ID_CAMERA, ax, ay)
+            upNowOnThread(NexusPointerTable.POINTER_ID_CAMERA, current.first, current.second)
+            downOnThread(NexusPointerTable.POINTER_ID_CAMERA, ax, ay)
             moveOnThread(
-                UnifiedPointerTable.POINTER_ID_CAMERA,
+                NexusPointerTable.POINTER_ID_CAMERA,
                 (ax + dx).coerceIn(bounds.minX, bounds.maxX),
                 (ay + dy).coerceIn(bounds.minY, bounds.maxY)
             )
         } else {
             moveOnThread(
-                UnifiedPointerTable.POINTER_ID_CAMERA,
+                NexusPointerTable.POINTER_ID_CAMERA,
                 candidateX.coerceIn(bounds.minX, bounds.maxX),
                 candidateY.coerceIn(bounds.minY, bounds.maxY)
             )
@@ -473,8 +559,8 @@ class UnifiedPointerEngine(
 
     private fun releaseCameraOnThread() {
         handler.removeCallbacks(cameraIdleReleaseRunnable)
-        val pos = table.currentPosition(UnifiedPointerTable.POINTER_ID_CAMERA) ?: return
-        upNowOnThread(UnifiedPointerTable.POINTER_ID_CAMERA, pos.first, pos.second)
+        val pos = table.currentPosition(NexusPointerTable.POINTER_ID_CAMERA) ?: return
+        upNowOnThread(NexusPointerTable.POINTER_ID_CAMERA, pos.first, pos.second)
     }
 
     private fun releaseAllOnThread() {
@@ -484,6 +570,7 @@ class UnifiedPointerEngine(
         }
         pendingReleaseRunnables.clear()
         downUptimeMs.clear()
+        emitHoverExitIfActiveOnThread()
         val events = table.releaseAll(SystemClock.uptimeMillis())
         for (ev in events) {
             try {

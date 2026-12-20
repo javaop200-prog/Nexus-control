@@ -7,7 +7,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import androidx.test.core.app.ApplicationProvider
 import com.example.input.KeyEventMetadata
-import com.example.input.UnifiedPointerTable
+import com.example.input.NexusPointerTable
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -92,12 +92,12 @@ class ExampleRobolectricTest {
 
     @Test
     fun `unified pointer table rejects invalid ids and composes multi-touch`() {
-        val table = UnifiedPointerTable()
+        val table = NexusPointerTable()
         assertEquals(null, table.down(-1, 100f, 100f, 1_000L))
         assertEquals(null, table.down(17, 200f, 200f, 1_001L))
         assertEquals(0, table.activeCount())
 
-        val camDown = table.down(UnifiedPointerTable.POINTER_ID_CAMERA, 900f, 360f, 1_000L)!!
+        val camDown = table.down(NexusPointerTable.POINTER_ID_CAMERA, 900f, 360f, 1_000L)!!
         assertEquals(MotionEvent.ACTION_DOWN, camDown.action)
         assertEquals(1, camDown.pointerCount)
         assertEquals(InputDevice.SOURCE_TOUCHSCREEN, camDown.source)
@@ -109,11 +109,11 @@ class ExampleRobolectricTest {
         assertEquals(2, vtDown.pointerCount)
         assertTrue(vtDown.eventTime >= 1_005L)
 
-        val camMove = table.move(UnifiedPointerTable.POINTER_ID_CAMERA, 920f, 375f, 1_010L)!!
+        val camMove = table.move(NexusPointerTable.POINTER_ID_CAMERA, 920f, 375f, 1_010L)!!
         assertEquals(MotionEvent.ACTION_MOVE, camMove.action)
         assertEquals(2, camMove.pointerCount)
 
-        val camUp = table.up(UnifiedPointerTable.POINTER_ID_CAMERA, 920f, 375f, 1_015L)!!
+        val camUp = table.up(NexusPointerTable.POINTER_ID_CAMERA, 920f, 375f, 1_015L)!!
         assertEquals(MotionEvent.ACTION_POINTER_UP, camUp.action and MotionEvent.ACTION_MASK)
         assertEquals(1, table.activeCount())
 
@@ -122,7 +122,7 @@ class ExampleRobolectricTest {
         assertEquals(0, table.activeCount())
 
         table.down(0, 100f, 100f, 1_030L)
-        table.down(UnifiedPointerTable.POINTER_ID_CURSOR, 500f, 300f, 1_035L)
+        table.down(NexusPointerTable.POINTER_ID_VIRTUAL_CURSOR, 500f, 300f, 1_035L)
         val flush = table.releaseAll(1_050L)
         assertEquals(2, flush.size)
         assertEquals(MotionEvent.ACTION_UP, flush.last().action)
@@ -131,7 +131,7 @@ class ExampleRobolectricTest {
 
     @Test
     fun `unified pointer table supports concurrent wasd mapped buttons and cursors`() {
-        val table = UnifiedPointerTable()
+        val table = NexusPointerTable()
         val wasdDown = table.down(KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID, 220f, 600f, 100L)!!
         assertEquals(MotionEvent.ACTION_DOWN, wasdDown.action)
         assertEquals(1, wasdDown.pointerCount)
@@ -150,7 +150,7 @@ class ExampleRobolectricTest {
         assertEquals(MotionEvent.ACTION_POINTER_DOWN, camDown.action and MotionEvent.ACTION_MASK)
         assertEquals(4, camDown.pointerCount)
 
-        val mcDown = table.down(KeyEventMetadata.POINTER_ID_CURSOR, 800f, 450f, 130L)!!
+        val mcDown = table.down(KeyEventMetadata.POINTER_ID_VIRTUAL_CURSOR, 800f, 450f, 130L)!!
         assertEquals(MotionEvent.ACTION_POINTER_DOWN, mcDown.action and MotionEvent.ACTION_MASK)
         assertEquals(5, mcDown.pointerCount)
 

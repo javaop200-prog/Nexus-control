@@ -282,17 +282,25 @@ class InputDispatcher(
     var mappedMouseButtonPointResolver: ((code: Int) -> Pair<Float, Float>?)? = null
 
     @Volatile
-    var unifiedPointerEngine: UnifiedPointerEngine? = null
+    var touchEngine: NexusTouchEngine? = null
 
     @Volatile
     var cursorPositionProvider: (() -> Pair<Float, Float>)? = null
 
     /**
-     * Optional verification callback invoked with actual injection position and boolean result
-     * for mouse clicks (LMB/RMB/MMB).
+     * Optional verification callback invoked with target `(x, y)`, whether a mapped layout
+     * control matched, the isolated `pointerId`, and real injection `ok` result for clicks.
      */
     @Volatile
-    var onMouseButtonInjectResult: ((button: Int, isDown: Boolean, x: Int, y: Int, ok: Boolean) -> Unit)? = null
+    var onMouseButtonInjectResult: ((
+        button: Int,
+        isDown: Boolean,
+        x: Int,
+        y: Int,
+        mapped: Boolean,
+        pointerId: Int,
+        ok: Boolean
+    ) -> Unit)? = null
 
     /**
      * Optional callback registered by FloatingOverlayService / Sandbox so any button mapped
@@ -716,7 +724,7 @@ class InputDispatcher(
             sendControlAction(code, pressed = false, sourceTag = "ReleaseAll")
         }
         _activeCodes.value = emptySet()
-        unifiedPointerEngine?.releaseAll()
+        touchEngine?.releaseAllPointers()
         inputHandler.post {
             runs.forEach { run ->
                 releaseRunCodesOnInjector(run, "ReleaseAll")
@@ -743,7 +751,7 @@ class InputDispatcher(
         }
         val elapsedMs = (SystemClock.uptimeMillis() - startMs).coerceAtLeast(0L)
         val remainingMs = (timeoutMs - elapsedMs).coerceAtLeast(40L)
-        unifiedPointerEngine?.releaseAllAndAwait(timeoutMs = remainingMs)
+        touchEngine?.releaseAllPointersAndAwait(timeoutMs = remainingMs)
     }
 
     fun clearLogs() {
@@ -1004,16 +1012,17 @@ class InputDispatcher(
 
         val mappedPoint = mappedMouseButtonPointResolver?.invoke(codeForMouseButton(button))
         val targetPoint = mappedPoint ?: cursorPositionProvider?.invoke()
+        val isMapped = mappedPoint != null
+        val ptrId = if (isMapped) {
+            pointerIdForMappedMouseButton(button)
+        } else {
+            NexusPointerTable.POINTER_ID_VIRTUAL_CURSOR
+        }
 
         if (!sandboxOnlyMode && canUseShizuku) {
-            val engine = unifiedPointerEngine
+            val engine = touchEngine
             if (engine != null && targetPoint != null) {
-                val ptrId = if (mappedPoint != null) {
-                    pointerIdForMappedMouseButton(button)
-                } else {
-                    UnifiedPointerTable.POINTER_ID_CURSOR
-                }
-                val holdMs = if (bypassMinHold) 0L else UnifiedPointerTable.MIN_CLICK_HOLD_MS
+                val holdMs = if (bypassMinHold) 0L else NexusPointerTable.MIN_CLICK_HOLD_MS
                 val tx = targetPoint.first
                 val ty = targetPoint.second
                 val callback = onMouseButtonInjectResult
@@ -1024,7 +1033,7 @@ class InputDispatcher(
                     pressed = pressed,
                     minHoldMs = holdMs,
                     onResult = if (callback != null) {
-                        { ok -> callback(button, pressed, tx.toInt(), ty.toInt(), ok) }
+                        { ok -> callback(button, pressed, tx.toInt(), ty.toInt(), isMapped, ptrId, ok) }
                     } else {
                         null
                     }
@@ -1035,6 +1044,8 @@ class InputDispatcher(
                     pressed,
                     targetPoint?.first?.toInt() ?: -1,
                     targetPoint?.second?.toInt() ?: -1,
+                    isMapped,
+                    ptrId,
                     false
                 )
             }
@@ -1045,13 +1056,15 @@ class InputDispatcher(
                 a11yPt.second,
                 durationMs = a11yTapDurationMs
             ) == true
-            onMouseButtonInjectResult?.invoke(button, true, a11yPt.first.toInt(), a11yPt.second.toInt(), ok)
+            onMouseButtonInjectResult?.invoke(button, true, a11yPt.first.toInt(), a11yPt.second.toInt(), isMapped, ptrId, ok)
         } else if (!sandboxOnlyMode) {
             onMouseButtonInjectResult?.invoke(
                 button,
                 pressed,
                 targetPoint?.first?.toInt() ?: -1,
                 targetPoint?.second?.toInt() ?: -1,
+                isMapped,
+                ptrId,
                 false
             )
         }

@@ -22,8 +22,9 @@ import android.view.KeyEvent
 object KeyEventMetadata {
 
     const val HARDWARE_KEYBOARD_DEVICE_ID = 1
-    const val POINTER_ID_CAMERA = UnifiedPointerTable.POINTER_ID_CAMERA
-    const val POINTER_ID_CURSOR = UnifiedPointerTable.POINTER_ID_CURSOR
+    const val POINTER_ID_CAMERA = NexusPointerTable.POINTER_ID_CAMERA
+    const val POINTER_ID_VIRTUAL_CURSOR = NexusPointerTable.POINTER_ID_VIRTUAL_CURSOR
+    const val POINTER_ID_CURSOR = POINTER_ID_VIRTUAL_CURSOR
     const val VIRTUAL_TOUCH_POINTER_ID = 8
     const val MAPPED_LMB_POINTER_ID = 11
     const val MAPPED_RMB_POINTER_ID = 12

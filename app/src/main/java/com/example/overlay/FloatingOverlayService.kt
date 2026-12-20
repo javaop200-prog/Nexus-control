@@ -106,11 +106,11 @@ import com.example.PojavControlApp
 import com.example.R
 import com.example.input.ControlAccessibilityService
 import com.example.input.KeyEventMetadata
+import com.example.input.NexusPointerTable
+import com.example.input.NexusTouchEngine
 import com.example.input.ShizukuBridge
 import com.example.input.ShizukuDiagnostics
 import com.example.input.ShizukuStatus
-import com.example.input.UnifiedPointerEngine
-import com.example.input.UnifiedPointerTable
 import com.example.util.LogBuffer
 import com.example.model.CameraLookMode
 import com.example.model.ControlProfile
@@ -239,9 +239,16 @@ class FloatingOverlayService :
     private var debugLogButtonParams: WindowManager.LayoutParams? = null
     private var debugLogDialog: AlertDialog? = null
 
-    // Clean-room unified multi-touch pointer engine + M-C virtual arrow cursor overlay
-    private var unifiedPointerEngine: UnifiedPointerEngine? = null
-    private var virtualCursorOverlay: VirtualCursorOverlay? = null
+    // Clean 4-layer core: unified multi-touch engine + always-on-top cursor + optional Tier C fallback
+    private var touchEngine: NexusTouchEngine? = null
+    private var cursorOverlay: NexusCursorOverlay? = null
+    private var tierCFallbackSurface: NexusTierCFallbackSurface? = null
+    private var tierCFallbackParams: WindowManager.LayoutParams? = null
+    @Volatile
+    private var tierCFallbackActive: Boolean = false
+    private val restoreTierCTouchableRunnable = Runnable {
+        setTierCFallbackPassThrough(false)
+    }
 
     @Volatile
     private var mcCursorX: Float = 960f
@@ -520,22 +527,25 @@ class FloatingOverlayService :
         appContainer.inputDispatcher.sandboxOnlyMode = false
         appContainer.inputDispatcher.loggingEnabled = false
 
-        unifiedPointerEngine?.shutdown()
-        val pointerEngine = UnifiedPointerEngine(appContainer.shizukuBridge)
-        unifiedPointerEngine = pointerEngine
-        virtualCursorOverlay?.destroy()
-        virtualCursorOverlay = VirtualCursorOverlay(this, windowManager)
+        touchEngine?.shutdown()
+        val engine = NexusTouchEngine(appContainer.shizukuBridge)
+        touchEngine = engine
+        cursorOverlay?.destroy()
+        cursorOverlay = NexusCursorOverlay(this, windowManager)
+        detachTierCFallbackSurface()
 
-        appContainer.inputDispatcher.unifiedPointerEngine = pointerEngine
+        appContainer.inputDispatcher.touchEngine = engine
         appContainer.inputDispatcher.cursorPositionProvider = { mcCursorX to mcCursorY }
         appContainer.inputDispatcher.mappedMouseButtonPointResolver = ::resolveMappedMouseButtonPoint
-        appContainer.inputDispatcher.onMouseButtonInjectResult = { button, isDown, x, y, ok ->
-            logV2ClickIfNeeded(
+        appContainer.inputDispatcher.onMouseButtonInjectResult = { button, isDown, x, y, mapped, pointerId, ok ->
+            logCoreClickIfNeeded(
                 button = button,
                 isDown = isDown,
                 mode = if (isMcCursorModeActive()) "M-C" else "M-A",
-                x = x,
-                y = y,
+                tx = x,
+                ty = y,
+                mapped = mapped,
+                pointerId = pointerId,
                 ok = ok
             )
         }
@@ -562,8 +572,14 @@ class FloatingOverlayService :
         appContainer.shizukuBridge.onConnectionLost = {
             isMcLmbHeld = false
             isMcRmbHeld = false
-            unifiedPointerEngine?.releaseAll()
+            touchEngine?.releaseAllPointers()
             appContainer.inputDispatcher.releaseAll()
+        }
+        appContainer.shizukuBridge.onTierCFallbackChanged = { needed ->
+            postSafe {
+                tierCFallbackActive = needed
+                syncTierCFallbackSurface()
+            }
         }
         appContainer.shizukuBridge.setMouseInputListener(shizukuMouseInputListener)
         appContainer.shizukuBridge.activateOverlaySession(enableVirtualKeyboard = !requestedEdit)
@@ -753,7 +769,8 @@ class FloatingOverlayService :
         PojavControlApp.from(this).container.inputDispatcher.sandboxOnlyMode = false
 
         val (sw, sh) = cachedScreenDimensionsPx()
-        virtualCursorOverlay?.attachIfNeeded(sw, sh, settingsFlowState.value.virtualCursorSizeDp)
+        cursorOverlay?.attachIfNeeded(sw, sh, settingsFlowState.value.virtualCursorSizeDp)
+        syncTierCFallbackSurface()
 
         rebuildControlWindows()
 
@@ -1246,7 +1263,7 @@ class FloatingOverlayService :
         )
         refreshOcclusionSnapshot()
         ensureToggleBallOnTop()
-        virtualCursorOverlay?.ensureOnTop()
+        cursorOverlay?.ensureOnTop()
     }
 
     private fun isMappedMouseButtonPassThroughControl(control: OverlayControl): Boolean {
@@ -1563,7 +1580,7 @@ class FloatingOverlayService :
             ensureCursorModeToggleOnTop()
             ensureDebugLogButtonOnTop()
             if (isMcCursorModeActive()) {
-                virtualCursorOverlay?.ensureOnTop()
+                cursorOverlay?.ensureOnTop()
             }
             return
         }
@@ -2023,16 +2040,70 @@ class FloatingOverlayService :
         return shouldShowVirtualCursor() && settingsFlowState.value.cursorMode == CursorMode.VISIBLE
     }
 
-    private fun logV2ClickIfNeeded(
+    private fun attachTierCFallbackSurface() {
+        if (isDestroyed || !PermissionGuards.safeCanDrawOverlays(this)) return
+        if (tierCFallbackSurface != null) return
+        val params = NexusTierCFallbackSurface.buildWindowParams(passThrough = false)
+        val surface = NexusTierCFallbackSurface(
+            context = this,
+            onMouseDelta = { dx, dy -> shizukuMouseInputListener.onMouseMove(dx, dy) },
+            onMouseButton = { btn, isDown -> shizukuMouseInputListener.onMouseButton(btn, isDown) }
+        )
+        if (safeAddView(surface, params)) {
+            tierCFallbackSurface = surface
+            tierCFallbackParams = params
+            ensureToggleBallOnTop()
+        }
+    }
+
+    private fun detachTierCFallbackSurface() {
+        mainHandler.removeCallbacks(restoreTierCTouchableRunnable)
+        val surface = tierCFallbackSurface
+        tierCFallbackSurface = null
+        tierCFallbackParams = null
+        if (surface != null) {
+            safeRemoveView(surface)
+        }
+    }
+
+    private fun setTierCFallbackPassThrough(passThrough: Boolean) {
+        val surface = tierCFallbackSurface ?: return
+        val params = tierCFallbackParams ?: return
+        val nextFlags = if (passThrough) {
+            params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        if (params.flags != nextFlags) {
+            params.flags = nextFlags
+            safeUpdateViewLayout(surface, params)
+        }
+    }
+
+    private fun syncTierCFallbackSurface() {
+        val shouldAttach = tierCFallbackActive && !isEditMode && isHudVisible
+        if (shouldAttach) {
+            attachTierCFallbackSurface()
+        } else {
+            detachTierCFallbackSurface()
+        }
+    }
+
+    private fun logCoreClickIfNeeded(
         button: Int,
         isDown: Boolean,
         mode: String,
-        x: Int,
-        y: Int,
+        tx: Int,
+        ty: Int,
+        mapped: Boolean,
+        pointerId: Int,
         ok: Boolean
     ) {
         if (loggedMouseButtonCount.getAndIncrement() < 5) {
-            LogBuffer.log("V2_CLICK: btn=$button down=$isDown mode=$mode pos=($x,$y) ok=$ok")
+            LogBuffer.log(
+                "CORE_CLICK: btn=$button down=$isDown mode=$mode " +
+                    "target=($tx,$ty) mapped=$mapped pointerId=$pointerId ok=$ok"
+            )
         }
     }
 
@@ -2051,35 +2122,36 @@ class FloatingOverlayService :
         val (sw, sh) = cachedScreenDimensionsPx()
         val cursorVisible = isMcCursorModeActive()
         if (cursorVisible) {
-            unifiedPointerEngine?.releaseCamera()
+            touchEngine?.releaseCamera()
             mcCursorX = mcCursorX.coerceIn(0f, (sw - 1).coerceAtLeast(1).toFloat())
             mcCursorY = mcCursorY.coerceIn(0f, (sh - 1).coerceAtLeast(1).toFloat())
-            virtualCursorOverlay?.show(
+            cursorOverlay?.show(
                 x = mcCursorX,
                 y = mcCursorY,
                 sizeDp = settings.virtualCursorSizeDp,
                 screenW = sw,
                 screenH = sh
             )
-            virtualCursorOverlay?.ensureOnTop()
+            cursorOverlay?.ensureOnTop()
         } else {
             isMcLmbHeld = false
             isMcRmbHeld = false
-            unifiedPointerEngine?.up(KeyEventMetadata.POINTER_ID_CURSOR, mcCursorX, mcCursorY, minHoldMs = 0L)
-            virtualCursorOverlay?.hide()
+            touchEngine?.up(KeyEventMetadata.POINTER_ID_VIRTUAL_CURSOR, mcCursorX, mcCursorY, minHoldMs = 0L)
+            cursorOverlay?.hide()
         }
+        syncTierCFallbackSurface()
 
-        val modeStateKey = "${activeMode.badgeLabel}:$cursorVisible"
+        val modeStateKey = "${activeMode.badgeLabel}:$cursorVisible:${sw}x${sh}"
         if (modeStateKey != lastLoggedV2ModeState) {
             lastLoggedV2ModeState = modeStateKey
-            LogBuffer.log("V2_MODE: ${activeMode.badgeLabel} cursorVisible=$cursorVisible")
+            LogBuffer.log("CORE_MODE: mode=${activeMode.badgeLabel} cursorVisible=$cursorVisible bounds=${sw}x${sh}")
         }
     }
 
     private fun resetCameraLookStateForModeTransition() {
         isMcLmbHeld = false
         isMcRmbHeld = false
-        unifiedPointerEngine?.releaseAll()
+        touchEngine?.releaseAllPointers()
     }
 
     private fun reclampVirtualCursorOverlay(screenW: Int, screenH: Int) {
@@ -2087,7 +2159,7 @@ class FloatingOverlayService :
         val maxY = (screenH - 1).coerceAtLeast(1).toFloat()
         mcCursorX = mcCursorX.coerceIn(0f, maxX)
         mcCursorY = mcCursorY.coerceIn(0f, maxY)
-        virtualCursorOverlay?.onScreenDimensionsChanged(screenW, screenH)
+        cursorOverlay?.onScreenDimensionsChanged(screenW, screenH)
     }
 
     private fun scaleCursorDelta(dx: Float, dy: Float, settings: OverlaySettings): Pair<Float, Float> {
@@ -2105,16 +2177,9 @@ class FloatingOverlayService :
             if (dx == 0 && dy == 0) return
 
             val settings = settingsFlowState.value
-            // Never silently divert M-C mode mouse moves into raw M-A camera drags when cursor is disabled.
             if (settings.cursorMode == CursorMode.VISIBLE && !settings.virtualCursorEnabled) return
 
             val isMc = isMcCursorModeActive()
-            if (loggedMouseMoveCount.getAndIncrement() < 5) {
-                val src = PermissionGuards.safeAppContainer(this@FloatingOverlayService)
-                    ?.shizukuBridge?.activeMouseSource ?: "unknown"
-                LogBuffer.log("V2_MOVE: src=$src dx=$dx dy=$dy mode=${if (isMc) "M-C" else "M-A"}")
-            }
-
             val (sw, sh) = cachedScreenDimensionsPx()
             val (scaledDx, scaledDy) = scaleCursorDelta(dx.toFloat(), dy.toFloat(), settings)
             if (scaledDx == 0f && scaledDy == 0f) return
@@ -2126,15 +2191,22 @@ class FloatingOverlayService :
                 val nextY = (mcCursorY + scaledDy).coerceIn(0f, maxY)
                 mcCursorX = nextX
                 mcCursorY = nextY
-                virtualCursorOverlay?.updatePosition(nextX, nextY)
+                cursorOverlay?.updatePosition(nextX, nextY)
+
+                if (loggedMouseMoveCount.getAndIncrement() < 5) {
+                    LogBuffer.log("CORE_MOVE: dx=$dx dy=$dy mode=M-C pos=(${nextX.toInt()},${nextY.toInt()})")
+                }
 
                 if (isMcLmbHeld) {
-                    unifiedPointerEngine?.move(KeyEventMetadata.POINTER_ID_CURSOR, nextX, nextY)
+                    touchEngine?.move(KeyEventMetadata.POINTER_ID_VIRTUAL_CURSOR, nextX, nextY)
                 } else if (!isMcRmbHeld) {
-                    unifiedPointerEngine?.dispatchMouseHover(nextX, nextY)
+                    touchEngine?.dispatchMouseHover(nextX, nextY)
                 }
             } else {
-                unifiedPointerEngine?.applyCameraDelta(
+                if (loggedMouseMoveCount.getAndIncrement() < 5) {
+                    LogBuffer.log("CORE_MOVE: dx=$dx dy=$dy mode=M-A pos=(${mcCursorX.toInt()},${mcCursorY.toInt()})")
+                }
+                touchEngine?.applyCameraDelta(
                     dx = scaledDx,
                     dy = scaledDy,
                     screenWidthPx = sw,
@@ -2149,6 +2221,18 @@ class FloatingOverlayService :
             val settings = settingsFlowState.value
             if (settings.cursorMode == CursorMode.VISIBLE && !settings.virtualCursorEnabled) return
 
+            if (tierCFallbackActive && isDown) {
+                postSafe {
+                    setTierCFallbackPassThrough(true)
+                    mainHandler.removeCallbacks(restoreTierCTouchableRunnable)
+                }
+            } else if (tierCFallbackActive && !isDown && !isMcLmbHeld && !isMcRmbHeld) {
+                postSafe {
+                    mainHandler.removeCallbacks(restoreTierCTouchableRunnable)
+                    mainHandler.postDelayed(restoreTierCTouchableRunnable, 60L)
+                }
+            }
+
             val isMc = isMcCursorModeActive()
             val appContainer = PermissionGuards.safeAppContainer(this@FloatingOverlayService) ?: return
             if (isMc) {
@@ -2157,27 +2241,38 @@ class FloatingOverlayService :
                         isMcLmbHeld = isDown
                         val cx = mcCursorX
                         val cy = mcCursorY
-                        val engine = unifiedPointerEngine
+                        val engine = touchEngine
                         if (engine != null) {
                             engine.setPointer(
-                                pointerId = KeyEventMetadata.POINTER_ID_CURSOR,
+                                pointerId = KeyEventMetadata.POINTER_ID_VIRTUAL_CURSOR,
                                 x = cx,
                                 y = cy,
                                 pressed = isDown,
-                                minHoldMs = UnifiedPointerTable.MIN_CLICK_HOLD_MS,
+                                minHoldMs = NexusPointerTable.MIN_CLICK_HOLD_MS,
                                 onResult = { ok ->
-                                    logV2ClickIfNeeded(
+                                    logCoreClickIfNeeded(
                                         button = button,
                                         isDown = isDown,
                                         mode = "M-C",
-                                        x = cx.toInt(),
-                                        y = cy.toInt(),
+                                        tx = cx.toInt(),
+                                        ty = cy.toInt(),
+                                        mapped = false,
+                                        pointerId = KeyEventMetadata.POINTER_ID_VIRTUAL_CURSOR,
                                         ok = ok
                                     )
                                 }
                             )
                         } else {
-                            logV2ClickIfNeeded(button, isDown, "M-C", cx.toInt(), cy.toInt(), ok = false)
+                            logCoreClickIfNeeded(
+                                button = button,
+                                isDown = isDown,
+                                mode = "M-C",
+                                tx = cx.toInt(),
+                                ty = cy.toInt(),
+                                mapped = false,
+                                pointerId = KeyEventMetadata.POINTER_ID_VIRTUAL_CURSOR,
+                                ok = false
+                            )
                         }
                     }
                     MotionEvent.BUTTON_SECONDARY -> {
@@ -2192,27 +2287,38 @@ class FloatingOverlayService :
                         } else {
                             val cx = mcCursorX
                             val cy = mcCursorY
-                            val engine = unifiedPointerEngine
+                            val engine = touchEngine
                             if (engine != null) {
                                 engine.setPointer(
                                     pointerId = KeyEventMetadata.MAPPED_RMB_POINTER_ID,
                                     x = cx,
                                     y = cy,
                                     pressed = isDown,
-                                    minHoldMs = UnifiedPointerTable.MIN_CLICK_HOLD_MS,
+                                    minHoldMs = NexusPointerTable.MIN_CLICK_HOLD_MS,
                                     onResult = { ok ->
-                                        logV2ClickIfNeeded(
+                                        logCoreClickIfNeeded(
                                             button = button,
                                             isDown = isDown,
                                             mode = "M-C",
-                                            x = cx.toInt(),
-                                            y = cy.toInt(),
+                                            tx = cx.toInt(),
+                                            ty = cy.toInt(),
+                                            mapped = false,
+                                            pointerId = KeyEventMetadata.MAPPED_RMB_POINTER_ID,
                                             ok = ok
                                         )
                                     }
                                 )
                             } else {
-                                logV2ClickIfNeeded(button, isDown, "M-C", cx.toInt(), cy.toInt(), ok = false)
+                                logCoreClickIfNeeded(
+                                    button = button,
+                                    isDown = isDown,
+                                    mode = "M-C",
+                                    tx = cx.toInt(),
+                                    ty = cy.toInt(),
+                                    mapped = false,
+                                    pointerId = KeyEventMetadata.MAPPED_RMB_POINTER_ID,
+                                    ok = false
+                                )
                             }
                         }
                     }
@@ -2978,7 +3084,7 @@ class FloatingOverlayService :
             val dispatcher = appContainer.inputDispatcher
             dispatcher.mappedMouseButtonPointResolver = null
             dispatcher.onMouseButtonInjectResult = null
-            dispatcher.unifiedPointerEngine = null
+            dispatcher.touchEngine = null
             dispatcher.cursorPositionProvider = null
             dispatcher.onToggleVirtualCursor = null
             dispatcher.onKeyboardRequiresShizukuWarning = null
@@ -2986,20 +3092,22 @@ class FloatingOverlayService :
 
             // Disconnect virtual USB HID keyboard & tear down Shizuku UserService session
             appContainer.shizukuBridge.onConnectionLost = null
+            appContainer.shizukuBridge.onTierCFallbackChanged = null
             appContainer.shizukuBridge.setMouseInputListener(null)
             appContainer.shizukuBridge.disconnectOverlaySession(awaitTeardownMs = 250L)
         }
 
         isMcLmbHeld = false
         isMcRmbHeld = false
-        unifiedPointerEngine?.shutdown()
-        unifiedPointerEngine = null
+        touchEngine?.shutdown()
+        touchEngine = null
 
         dismissQuickMenu()
         dismissActiveModal()
         detachToolbarWindow()
-        virtualCursorOverlay?.destroy()
-        virtualCursorOverlay = null
+        detachTierCFallbackSurface()
+        cursorOverlay?.destroy()
+        cursorOverlay = null
         clearControlWindows()
         detachDebugLogButton()
         detachCursorModeToggle()

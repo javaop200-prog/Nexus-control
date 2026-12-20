@@ -623,7 +623,7 @@ class PlayControlButtonView(
     }
 
     private fun handleIsolatedTouchEvent(event: MotionEvent): Boolean {
-        // Never allow UnifiedPointerEngine injected touches to re-trigger this overlay button.
+        // Never allow NexusTouchEngine injected touches to re-trigger this overlay button.
         if (isInjectedUnifiedPointerEvent(event)) {
             return false
         }

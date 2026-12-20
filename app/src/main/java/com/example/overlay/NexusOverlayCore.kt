@@ -1,5 +1,6 @@
 package com.example.overlay
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -11,22 +12,27 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
+import com.example.input.MonitorMotionTracker
 import kotlin.math.roundToInt
 
 /**
- * Minimalist, high-FPS virtual mouse cursor overlay for Mode C (M-C).
+ * Layer 3: Always-on-top, non-focusable, pass-through virtual cursor overlay for Mode C (`M-C`).
  *
- * - Mounted inside a transparent MATCH_PARENT window with `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE`
- *   so it NEVER intercepts finger touches, injected touchscreen events, or physical keyboard focus.
- * - Updates the arrow [ImageView] position strictly on the Main Looper via coalesced `translationX`
- *   / `translationY` property writes (no WindowManager relayouts per frame).
- * - Clamps coordinates cleanly within Portrait or Landscape screen bounds.
+ * - Strictly mounted with `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE | FLAG_LAYOUT_IN_SCREEN |
+ *   FLAG_LAYOUT_NO_LIMITS` and `PixelFormat.TRANSLUCENT` so it NEVER steals keyboard focus or
+ *   blocks finger touches / injected touchscreen clicks.
+ * - Arrow tip sits pixel-exact at `(0, 0)` of the `ImageView`, so `translationX`/`translationY`
+ *   places the hotspot directly on `(cursorX, cursorY)`.
+ * - All view mutations execute strictly on `Handler(Looper.getMainLooper())`.
+ * - Recovers cleanly if a previous re-attach left a detached container reference.
  */
-class VirtualCursorOverlay(
+class NexusCursorOverlay(
     private val context: Context,
     private val windowManager: WindowManager
 ) {
@@ -94,12 +100,7 @@ class VirtualCursorOverlay(
                 updateSizeInternal(this.cursorSizeDp)
                 return
             }
-            // Recover cleanly if a previous re-attach left a detached container reference.
-            containerView = null
-            cursorImageView = null
-            windowParams = null
-            cursorBitmap?.recycle()
-            cursorBitmap = null
+            clearDetachedState()
         }
 
         val sizePx = dpToCursorPx(this.cursorSizeDp)
@@ -156,6 +157,7 @@ class VirtualCursorOverlay(
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
+            title = "NexusMC_Cursor"
         }
 
         val added = runCatching {
@@ -167,7 +169,11 @@ class VirtualCursorOverlay(
             containerView = container
             cursorImageView = img
             windowParams = params
-            scheduleMainUpdate()
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                applyFrameNow()
+            } else {
+                scheduleMainUpdate()
+            }
         } else {
             cursorBitmap = null
             bmp.recycle()
@@ -181,11 +187,16 @@ class VirtualCursorOverlay(
         pendingX = x.coerceIn(0f, (screenWidthPx - 1).coerceAtLeast(1).toFloat())
         pendingY = y.coerceIn(0f, (screenHeightPx - 1).coerceAtLeast(1).toFloat())
         pendingVisible = true
-        attachIfNeeded(screenWidthPx, screenHeightPx, sizeDp)
         if (Looper.myLooper() == Looper.getMainLooper()) {
+            attachIfNeeded(screenWidthPx, screenHeightPx, sizeDp)
             applyFrameNow()
         } else {
-            scheduleMainUpdate()
+            mainHandler.post {
+                if (!isDestroyed) {
+                    attachIfNeeded(screenWidthPx, screenHeightPx, sizeDp)
+                    applyFrameNow()
+                }
+            }
         }
     }
 
@@ -206,18 +217,6 @@ class VirtualCursorOverlay(
         scheduleMainUpdate()
     }
 
-    fun updateSize(sizeDp: Float) {
-        if (isDestroyed) return
-        val clamped = sizeDp.coerceIn(14f, 64f)
-        if (kotlin.math.abs(clamped - cursorSizeDp) < 0.5f) return
-        cursorSizeDp = clamped
-        mainHandler.post {
-            if (!isDestroyed) {
-                updateSizeInternal(clamped)
-            }
-        }
-    }
-
     fun onScreenDimensionsChanged(screenW: Int, screenH: Int) {
         if (isDestroyed) return
         screenWidthPx = screenW.coerceAtLeast(1)
@@ -231,35 +230,16 @@ class VirtualCursorOverlay(
         if (isDestroyed) return
         val container = containerView ?: return
         val params = windowParams ?: return
-        if (!container.isAttachedToWindow) {
-            // Re-add cleanly instead of silently ignoring a detached cursor overlay.
-            val reAdded = runCatching {
-                windowManager.addView(container, params)
-                true
-            }.getOrDefault(false)
-            if (!reAdded) {
-                containerView = null
-                cursorImageView = null
-                windowParams = null
-                cursorBitmap?.recycle()
-                cursorBitmap = null
-            } else {
-                applyFrameNow()
-            }
-            return
+        if (container.isAttachedToWindow) {
+            runCatching { windowManager.removeViewImmediate(container) }
+                .onFailure { runCatching { windowManager.removeView(container) } }
         }
-        runCatching { windowManager.removeViewImmediate(container) }
-            .onFailure { runCatching { windowManager.removeView(container) } }
         val reAdded = runCatching {
             windowManager.addView(container, params)
             true
         }.getOrDefault(false)
         if (!reAdded) {
-            containerView = null
-            cursorImageView = null
-            windowParams = null
-            cursorBitmap?.recycle()
-            cursorBitmap = null
+            clearDetachedState()
         } else {
             applyFrameNow()
         }
@@ -278,6 +258,14 @@ class VirtualCursorOverlay(
             runCatching { windowManager.removeViewImmediate(container) }
                 .onFailure { runCatching { windowManager.removeView(container) } }
         }
+        cursorBitmap?.recycle()
+        cursorBitmap = null
+    }
+
+    private fun clearDetachedState() {
+        containerView = null
+        cursorImageView = null
+        windowParams = null
         cursorBitmap?.recycle()
         cursorBitmap = null
     }
@@ -308,6 +296,10 @@ class VirtualCursorOverlay(
         return (sizeDp.coerceIn(14f, 64f) * density).roundToInt().coerceAtLeast(24)
     }
 
+    /**
+     * Draws a crisp white pointer arrow with black border and tip anchored at `(0, 0)` so
+     * `translationX`/`translationY` places the click hotspot exactly under `(cursorX, cursorY)`.
+     */
     private fun buildCrispArrowBitmap(sizePx: Int): Bitmap {
         val w = sizePx.coerceAtLeast(24)
         val bmp = Bitmap.createBitmap(w, w, Bitmap.Config.ARGB_8888)
@@ -315,13 +307,13 @@ class VirtualCursorOverlay(
         val scale = w / 28f
 
         val path = Path().apply {
-            moveTo(1.5f * scale, 1.5f * scale)
-            lineTo(1.5f * scale, 22.0f * scale)
-            lineTo(6.8f * scale, 17.0f * scale)
-            lineTo(10.8f * scale, 25.0f * scale)
-            lineTo(14.0f * scale, 23.4f * scale)
-            lineTo(10.0f * scale, 15.5f * scale)
-            lineTo(17.2f * scale, 15.5f * scale)
+            moveTo(0f, 0f)
+            lineTo(0f, 21.0f * scale)
+            lineTo(5.6f * scale, 16.0f * scale)
+            lineTo(9.8f * scale, 24.4f * scale)
+            lineTo(13.0f * scale, 22.8f * scale)
+            lineTo(8.8f * scale, 14.5f * scale)
+            lineTo(16.2f * scale, 14.5f * scale)
             close()
         }
 
@@ -334,7 +326,7 @@ class VirtualCursorOverlay(
         }
         val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 2.0f * scale
+            strokeWidth = 1.9f * scale
             strokeJoin = Paint.Join.ROUND
             strokeCap = Paint.Cap.ROUND
             color = Color.BLACK
@@ -348,5 +340,154 @@ class VirtualCursorOverlay(
         canvas.drawPath(path, fillPaint)
         canvas.drawPath(path, outlinePaint)
         return bmp
+    }
+}
+
+/**
+ * Layer 1 Tier C fallback surface restored from early Neon commit `e8bb1e8` (`McTouchInputSurfaceView`).
+ *
+ * Mounted ONLY when both Tier A (`/dev/input`) and Tier B (`IInputManager.monitorGestureInput`)
+ * fail to initialize (`CORE_INIT: tier=C_NEEDED`).
+ * - Always keeps `FLAG_NOT_FOCUSABLE` (NO `requestPointerCapture()`, so keyboard focus is never stolen).
+ * - Filters out Nexus injected pointer IDs (`20`, `21`, `11`, `12`, `13`).
+ * - Supports temporary pass-through (`FLAG_NOT_TOUCHABLE`) during injected clicks so taps hit the
+ *   game window underneath cleanly.
+ */
+@SuppressLint("ViewConstructor", "ClickableViewAccessibility")
+class NexusTierCFallbackSurface(
+    context: Context,
+    private val onMouseDelta: (dx: Int, dy: Int) -> Unit,
+    private val onMouseButton: (button: Int, isDown: Boolean) -> Unit
+) : View(context) {
+
+    private var hasLastPos = false
+    private var lastX = 0f
+    private var lastY = 0f
+    private var accumX = 0f
+    private var accumY = 0f
+    private var lastButtonState = 0
+
+    init {
+        isFocusable = false
+        isFocusableInTouchMode = false
+        isClickable = false
+        setBackgroundColor(Color.TRANSPARENT)
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (handlePhysicalMouse(event)) return true
+        return super.onGenericMotionEvent(event)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (handlePhysicalMouse(event)) return true
+        return false
+    }
+
+    private fun handlePhysicalMouse(event: MotionEvent): Boolean {
+        if (!event.isFromSource(InputDevice.SOURCE_MOUSE)) return false
+        for (i in 0 until event.pointerCount) {
+            if (MonitorMotionTracker.isInjectedNexusPointerId(event.getPointerId(i))) {
+                return false
+            }
+        }
+        val relX = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
+        val relY = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+        val dx: Float
+        val dy: Float
+        if (relX != 0f || relY != 0f) {
+            dx = relX
+            dy = relY
+            lastX = event.x
+            lastY = event.y
+            hasLastPos = true
+        } else if (hasLastPos) {
+            dx = event.x - lastX
+            dy = event.y - lastY
+            lastX = event.x
+            lastY = event.y
+        } else {
+            dx = 0f
+            dy = 0f
+            lastX = event.x
+            lastY = event.y
+            hasLastPos = true
+        }
+
+        if (dx.isFinite() && dy.isFinite() && (dx != 0f || dy != 0f)) {
+            accumX += dx
+            accumY += dy
+            val ix = accumX.toInt()
+            val iy = accumY.toInt()
+            if (ix != 0 || iy != 0) {
+                accumX -= ix
+                accumY -= iy
+                onMouseDelta(ix, iy)
+            }
+        }
+
+        when (event.actionMasked) {
+            MotionEvent.ACTION_BUTTON_PRESS -> {
+                if (event.actionButton == MotionEvent.BUTTON_PRIMARY ||
+                    event.actionButton == MotionEvent.BUTTON_SECONDARY
+                ) {
+                    onMouseButton(event.actionButton, true)
+                }
+                lastButtonState = event.buttonState
+            }
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                if (event.actionButton == MotionEvent.BUTTON_PRIMARY ||
+                    event.actionButton == MotionEvent.BUTTON_SECONDARY
+                ) {
+                    onMouseButton(event.actionButton, false)
+                }
+                lastButtonState = event.buttonState
+            }
+            else -> {
+                val btnState = event.buttonState
+                val prevP = (lastButtonState and MotionEvent.BUTTON_PRIMARY) != 0
+                val nextP = (btnState and MotionEvent.BUTTON_PRIMARY) != 0
+                if (prevP != nextP) onMouseButton(MotionEvent.BUTTON_PRIMARY, nextP)
+                val prevS = (lastButtonState and MotionEvent.BUTTON_SECONDARY) != 0
+                val nextS = (btnState and MotionEvent.BUTTON_SECONDARY) != 0
+                if (prevS != nextS) onMouseButton(MotionEvent.BUTTON_SECONDARY, nextS)
+                lastButtonState = btnState
+            }
+        }
+        return true
+    }
+
+    companion object {
+        fun buildWindowParams(passThrough: Boolean): WindowManager.LayoutParams {
+            var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+            if (passThrough) {
+                flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            }
+            return WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WindowManager.LayoutParams.TYPE_PHONE
+                },
+                flags,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+                title = "NexusMC_TierCFallback"
+            }
+        }
     }
 }

@@ -8,12 +8,12 @@ import android.view.InputEventReceiver
 import android.view.MotionEvent
 
 /**
- * Pure, JVM-unit-testable tracker that converts `SOURCE_MOUSE` [MotionEvent] streams from
- * `InputMonitor` into relative `(dx, dy)` deltas and LMB/RMB button edge callbacks.
+ * Pure, JVM-unit-testable tracker that converts genuine physical `SOURCE_MOUSE` [MotionEvent]
+ * streams from `InputMonitor` into relative `(dx, dy)` deltas and LMB/RMB button edge callbacks.
  *
  * - Prefers `AXIS_RELATIVE_X` / `AXIS_RELATIVE_Y` when non-zero.
- * - Falls back to `(x - lastX, y - lastY)` while accumulating sub-pixel fractions so slow moves
- *   never truncate permanently to zero.
+ * - Falls back to `(x - lastX, y - lastY)` with sub-pixel accumulation so slow moves never
+ *   truncate permanently to zero.
  * - Tracks `buttonState` transitions for `BUTTON_PRIMARY (1)` and `BUTTON_SECONDARY (2)`.
  */
 class MonitorMotionTracker {
@@ -38,7 +38,7 @@ class MonitorMotionTracker {
     ) {
         if (rawLoggedCount < MAX_RAW_LOG_LINES) {
             rawLoggedCount++
-            onRawSample("V2_RAW_MOUSE: mon a=$actionMasked x=$x y=$y rx=$relX ry=$relY btn=$buttonState")
+            onRawSample("CORE_RAW: mon a=$actionMasked x=$x y=$y rx=$relX ry=$relY btn=$buttonState")
         }
 
         val deltaX: Float
@@ -101,21 +101,40 @@ class MonitorMotionTracker {
 
     companion object {
         private const val MAX_RAW_LOG_LINES = 3
+
+        /**
+         * Returns true if any pointer inside [event] carries an isolated Nexus pointer ID
+         * (`20`, `21`, `11`, `12`, `13`) so `InputMonitor` never feeds our own injected events
+         * back into the capture loop.
+         */
+        fun isInjectedNexusPointerId(pointerId: Int): Boolean {
+            return pointerId == KeyEventMetadata.POINTER_ID_CAMERA ||
+                pointerId == KeyEventMetadata.POINTER_ID_VIRTUAL_CURSOR ||
+                pointerId == KeyEventMetadata.MAPPED_LMB_POINTER_ID ||
+                pointerId == KeyEventMetadata.MAPPED_RMB_POINTER_ID ||
+                pointerId == KeyEventMetadata.MAPPED_MMB_POINTER_ID
+        }
     }
 }
 
 /**
  * Isolated [InputEventReceiver] subclass loaded strictly inside the privileged Shizuku UID 2000
- * process when `/dev/input/event*` is blocked by SELinux and `IInputManager.monitorGestureInput`
- * is active. Always calls `finishInputEvent(event, false)` in `finally` so system input dispatch
- * is never stalled or consumed.
+ * process when Tier A (`/dev/input`) is blocked by SELinux and Tier B
+ * (`IInputManager.monitorGestureInput`) is active.
+ *
+ * - Skips any event carrying Nexus injected pointer IDs (`20`, `21`, `11`, `12`, `13`) so
+ *   self-injected hover/click events never create a feedback loop.
+ * - Triggers [onPilferMouseGesture] on genuine physical mouse press/down so Android stops
+ *   delivering raw mouse-as-touch fallthrough events to games underneath.
+ * - Always calls `finishInputEvent(event, false)` in `finally`.
  */
 class MonitorInputEventReceiver(
     inputChannel: InputChannel,
     looper: Looper,
     private val onMove: (dx: Int, dy: Int) -> Unit,
     private val onButton: (button: Int, isDown: Boolean) -> Unit,
-    private val onStatus: (message: String) -> Unit
+    private val onStatus: (message: String) -> Unit,
+    private val onPilferMouseGesture: () -> Unit = {}
 ) : InputEventReceiver(inputChannel, looper) {
 
     private val tracker = MonitorMotionTracker()
@@ -123,8 +142,20 @@ class MonitorInputEventReceiver(
     override fun onInputEvent(event: InputEvent) {
         try {
             if (event is MotionEvent && event.isFromSource(InputDevice.SOURCE_MOUSE)) {
+                val count = event.pointerCount
+                for (i in 0 until count) {
+                    if (MonitorMotionTracker.isInjectedNexusPointerId(event.getPointerId(i))) {
+                        return
+                    }
+                }
+                val actionMasked = event.actionMasked
+                if (actionMasked == MotionEvent.ACTION_DOWN ||
+                    actionMasked == MotionEvent.ACTION_BUTTON_PRESS
+                ) {
+                    onPilferMouseGesture()
+                }
                 tracker.feed(
-                    actionMasked = event.actionMasked,
+                    actionMasked = actionMasked,
                     x = event.x,
                     y = event.y,
                     relX = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X),

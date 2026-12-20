@@ -62,7 +62,7 @@ class ShizukuInputUserService(
     private val mouseDaemonLock = Any()
     @Volatile
     private var mouseCallback: IShizukuMouseCallback? = null
-    private var mouseDaemon: RawMouseDaemon? = null
+    private var mouseCapture: NexusInputCapture? = null
 
     init {
         exemptHiddenApis()
@@ -86,18 +86,18 @@ class ShizukuInputUserService(
             val nextBinder = runCatching { callback?.asBinder() }.getOrNull()
             mouseCallback = callback
             if (callback == null) {
-                mouseDaemon?.stop()
-                mouseDaemon = null
+                mouseCapture?.stop()
+                mouseCapture = null
                 return
             }
-            val existing = mouseDaemon
-            // If callback binder changed (e.g., FloatingOverlayService restarted) or daemon died,
-            // stop the old mouse daemon and launch a single clean instance.
+            val existing = mouseCapture
+            // If callback binder changed (e.g., FloatingOverlayService restarted) or capture stopped,
+            // dispose previous readers/threads cleanly and start a single fresh instance.
             if (existing == null || !existing.isRunning() || prevBinder !== nextBinder) {
                 runCatching { existing?.stop() }
-                val fresh = RawMouseDaemon(
-                    onMove = { dx, dy ->
-                        val cb = mouseCallback ?: return@RawMouseDaemon
+                val fresh = NexusInputCapture(
+                    onMouseDelta = { dx, dy ->
+                        val cb = mouseCallback ?: return@NexusInputCapture
                         try {
                             cb.onMouseMove(dx, dy)
                         } catch (_: DeadObjectException) {
@@ -105,8 +105,8 @@ class ShizukuInputUserService(
                         } catch (_: Throwable) {
                         }
                     },
-                    onButton = { button, isDown ->
-                        val cb = mouseCallback ?: return@RawMouseDaemon
+                    onMouseButton = { button, isDown ->
+                        val cb = mouseCallback ?: return@NexusInputCapture
                         try {
                             cb.onMouseButton(button, isDown)
                         } catch (_: DeadObjectException) {
@@ -115,7 +115,7 @@ class ShizukuInputUserService(
                         }
                     },
                     onStatus = { message ->
-                        val cb = mouseCallback ?: return@RawMouseDaemon
+                        val cb = mouseCallback ?: return@NexusInputCapture
                         try {
                             cb.onMouseStatus(message)
                         } catch (_: DeadObjectException) {
@@ -124,7 +124,7 @@ class ShizukuInputUserService(
                         }
                     }
                 )
-                mouseDaemon = fresh
+                mouseCapture = fresh
                 fresh.start()
             }
         }
@@ -134,8 +134,8 @@ class ShizukuInputUserService(
         synchronized(mouseDaemonLock) {
             if (mouseCallback === deadCb) {
                 mouseCallback = null
-                mouseDaemon?.stop()
-                mouseDaemon = null
+                mouseCapture?.stop()
+                mouseCapture = null
             }
         }
     }
@@ -203,8 +203,8 @@ class ShizukuInputUserService(
     override fun destroy() {
         synchronized(mouseDaemonLock) {
             mouseCallback = null
-            runCatching { mouseDaemon?.stop() }
-            mouseDaemon = null
+            runCatching { mouseCapture?.stop() }
+            mouseCapture = null
         }
         runCatching { releaseAllInputs() }
         runCatching { uinputKeyboard.destroy() }

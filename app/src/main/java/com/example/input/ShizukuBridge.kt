@@ -100,6 +100,9 @@ class ShizukuBridge(private val context: Context) {
     var onConnectionLost: (() -> Unit)? = null
 
     @Volatile
+    var onTierCFallbackChanged: ((needed: Boolean) -> Unit)? = null
+
+    @Volatile
     var activeMouseSource: String = "none"
         private set
 
@@ -115,10 +118,18 @@ class ShizukuBridge(private val context: Context) {
         override fun onMouseStatus(message: String?) {
             if (!message.isNullOrBlank()) {
                 when {
-                    message.startsWith("V2_DAEMON_STARTED") -> activeMouseSource = "starting"
-                    message.startsWith("V2_DEVINPUT:") && !message.contains("opened=0 ") -> activeMouseSource = "devinput"
-                    message.startsWith("V2_MONITOR_STARTED") -> activeMouseSource = "monitor"
-                    message.startsWith("V2_MONITOR_FAIL") -> activeMouseSource = "failed"
+                    message.startsWith("CORE_INIT: tier=A") -> {
+                        activeMouseSource = "tierA_evdev"
+                        runCatching { onTierCFallbackChanged?.invoke(false) }
+                    }
+                    message.startsWith("CORE_INIT: tier=B") -> {
+                        activeMouseSource = "tierB_monitor"
+                        runCatching { onTierCFallbackChanged?.invoke(false) }
+                    }
+                    message.startsWith("CORE_INIT: tier=C_NEEDED") -> {
+                        activeMouseSource = "tierC_overlay"
+                        runCatching { onTierCFallbackChanged?.invoke(true) }
+                    }
                 }
                 LogBuffer.log(message)
             }
@@ -975,8 +986,8 @@ class ShizukuBridge(private val context: Context) {
 
     /**
      * Injects a unified [InputEvent] directly via [ShizukuBinderWrapper] -> `IInputManager`
-     * using [invokeBinderInject]. Used by [UnifiedPointerEngine] for multi-touch touchscreen
-     * and cursor hover injection.
+     * using [invokeBinderInject]. Used by [NexusTouchEngine] for multi-touch touchscreen
+     * and isolated `POINTER_ID_VIRTUAL_CURSOR (21)` cursor hover injection.
      */
     fun injectBinderInputEvent(event: InputEvent): Boolean {
         if (!isReadyOrConnecting()) return false
