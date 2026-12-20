@@ -9,6 +9,7 @@ import com.example.input.InputDispatcher
 import com.example.input.KeyEventMetadata
 import com.example.input.MouseButtonProtocol
 import com.example.input.MouseButtonStateTracker
+import com.example.input.ShizukuMouseReader
 import com.example.input.VirtualPointerTable
 import com.example.input.executeMacroSequence
 import com.example.model.AppTheme
@@ -951,5 +952,50 @@ class ExampleUnitTest {
         val wasdUp = table.up(KeyEventMetadata.VIRTUAL_TOUCH_POINTER_ID, 220f, 600f, 180L)!!
         assertEquals(MotionEvent.ACTION_UP, wasdUp.action)
         assertEquals(0, table.activeCount())
+    }
+
+    @Test
+    fun shizukuMouseReaderParsesGeteventRelativeAndButtonLines() {
+        assertEquals(-1, ShizukuMouseReader.parseSignedHexInt32("ffffffff"))
+        assertEquals(-5, ShizukuMouseReader.parseSignedHexInt32("fffffffb"))
+        assertEquals(12, ShizukuMouseReader.parseSignedHexInt32("0000000c"))
+
+        val parser = ShizukuMouseReader.GeteventLineParser()
+        val moves = mutableListOf<Pair<Int, Int>>()
+        val buttons = mutableListOf<Pair<Int, Boolean>>()
+        var firstEventCalls = 0
+
+        val sampleLines = listOf(
+            "/dev/input/event4: EV_REL       REL_X                fffffffd            ",
+            "/dev/input/event4: EV_REL       REL_X                ffffffff            ",
+            "/dev/input/event4: EV_REL       REL_Y                00000007            ",
+            "/dev/input/event4: EV_SYN       SYN_REPORT           00000000            ",
+            "/dev/input/event4: EV_KEY       BTN_LEFT             DOWN                ",
+            "/dev/input/event4: EV_SYN       SYN_REPORT           00000000            ",
+            "/dev/input/event4: EV_KEY       BTN_LEFT             UP                  ",
+            "/dev/input/event4: EV_KEY       BTN_RIGHT            00000001            ",
+            "/dev/input/event4: EV_KEY       BTN_RIGHT            00000000            "
+        )
+
+        for (line in sampleLines) {
+            parser.feedLine(
+                line = line,
+                onFirstEvent = { firstEventCalls++ },
+                onMove = { dx, dy -> moves.add(dx to dy) },
+                onButton = { btn, down -> buttons.add(btn to down) }
+            )
+        }
+
+        assertEquals(1, firstEventCalls)
+        assertEquals(listOf(-4 to 7), moves)
+        assertEquals(
+            listOf(
+                MotionEvent.BUTTON_PRIMARY to true,
+                MotionEvent.BUTTON_PRIMARY to false,
+                MotionEvent.BUTTON_SECONDARY to true,
+                MotionEvent.BUTTON_SECONDARY to false
+            ),
+            buttons
+        )
     }
 }

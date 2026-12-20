@@ -231,6 +231,17 @@ class McCursorController(
 
     fun currentCursorY(): Float = engine.cursorY
 
+    fun handleExternalMouseMove(dx: Float, dy: Float): Boolean {
+        if (!isActive || isDestroyed) return false
+        if (!dx.isFinite() || !dy.isFinite()) return false
+        if (dx == 0f && dy == 0f) return true
+        val sens = sensitivity.coerceIn(0.1f, 5.0f)
+        runOnMain {
+            handleMoveDelta(dx * sens, dy * sens)
+        }
+        return true
+    }
+
     fun handleExternalMouseButton(button: Int, pressed: Boolean): Boolean {
         if (!isActive || isDestroyed) return false
         engine.setButton(button, pressed)

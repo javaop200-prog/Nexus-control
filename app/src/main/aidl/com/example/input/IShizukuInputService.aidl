@@ -1,6 +1,9 @@
 package com.example.input;
 
+import com.example.input.IShizukuMouseCallback;
+
 interface IShizukuInputService {
+    void setMouseCallback(IShizukuMouseCallback callback);
     boolean injectKeyEvent(int keyCode, int action, int metaState);
     boolean injectMouseButton(int button, int action, float x, float y);
     boolean injectMouseMove(float x, float y, float dx, float dy, int buttonState, boolean sendRelative);

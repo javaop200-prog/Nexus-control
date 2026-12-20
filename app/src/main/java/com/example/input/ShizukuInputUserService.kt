@@ -2,6 +2,7 @@ package com.example.input
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.DeadObjectException
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
@@ -63,6 +64,10 @@ class ShizukuInputUserService(
 
     private val uinputKeyboard = UinputKeyboardDriver()
     private val keyEventFactory = KeyEventMetadata.HardwareKeyEventFactory()
+    private val mouseReaderLock = Any()
+    @Volatile
+    private var mouseCallback: IShizukuMouseCallback? = null
+    private var mouseReader: ShizukuMouseReader? = null
     private val mouseLock = Any()
     private val cameraTouchLock = Any()
     private var cameraPointerActive: Boolean = false
@@ -164,6 +169,59 @@ class ShizukuInputUserService(
         }.getOrNull()
         virtualTouchDispatcher = VirtualTouchMotionDispatcher(setDisplayIdMethod)
         ensureInjector()
+    }
+
+    override fun setMouseCallback(callback: IShizukuMouseCallback?) {
+        synchronized(mouseReaderLock) {
+            mouseCallback = callback
+            if (callback == null) {
+                mouseReader?.stop()
+                mouseReader = null
+                return
+            }
+            if (mouseReader == null) {
+                mouseReader = ShizukuMouseReader(
+                    onMove = { dx, dy ->
+                        val cb = mouseCallback ?: return@ShizukuMouseReader
+                        try {
+                            cb.onMouseMove(dx, dy)
+                        } catch (_: DeadObjectException) {
+                            clearDeadMouseCallback(cb)
+                        } catch (_: Throwable) {
+                        }
+                    },
+                    onButton = { button, isDown ->
+                        val cb = mouseCallback ?: return@ShizukuMouseReader
+                        try {
+                            cb.onMouseButton(button, isDown)
+                        } catch (_: DeadObjectException) {
+                            clearDeadMouseCallback(cb)
+                        } catch (_: Throwable) {
+                        }
+                    },
+                    onStatus = { message ->
+                        val cb = mouseCallback ?: return@ShizukuMouseReader
+                        try {
+                            cb.onMouseStatus(message)
+                        } catch (_: DeadObjectException) {
+                            clearDeadMouseCallback(cb)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                )
+            }
+            mouseReader?.start()
+        }
+    }
+
+    private fun clearDeadMouseCallback(deadCb: IShizukuMouseCallback) {
+        synchronized(mouseReaderLock) {
+            if (mouseCallback === deadCb) {
+                mouseCallback = null
+                mouseReader?.stop()
+                mouseReader = null
+            }
+        }
     }
 
     override fun injectKeyEvent(keyCode: Int, action: Int, metaState: Int): Boolean {
@@ -1146,6 +1204,11 @@ class ShizukuInputUserService(
     override fun ping(): Boolean = ensureInjector() != null || uinputKeyboard.isActive()
 
     override fun destroy() {
+        synchronized(mouseReaderLock) {
+            mouseCallback = null
+            runCatching { mouseReader?.stop() }
+            mouseReader = null
+        }
         runCatching { releaseAllInputs() }
         runCatching { uinputKeyboard.destroy() }
         keyEventFactory.clear()

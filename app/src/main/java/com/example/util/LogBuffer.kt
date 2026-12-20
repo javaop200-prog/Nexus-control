@@ -17,6 +17,19 @@ object LogBuffer {
     private val entries = ArrayDeque<String>(MAX_ENTRIES)
     private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
+    fun log(message: String) {
+        if (message.isBlank()) return
+        val threadName = Thread.currentThread().name
+        synchronized(lock) {
+            val timestamp = timeFormat.format(Date())
+            val entry = "[$timestamp] [$threadName] $message"
+            if (entries.size >= MAX_ENTRIES) {
+                entries.removeFirst()
+            }
+            entries.addLast(entry)
+        }
+    }
+
     fun log(throwable: Throwable) {
         val threadName = Thread.currentThread().name
         val stack = StringWriter().also { sw ->

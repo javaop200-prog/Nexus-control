@@ -77,6 +77,11 @@ data class ShizukuDiagnostics(
 @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
 class ShizukuBridge(private val context: Context) {
 
+    interface MouseInputListener {
+        fun onMouseMove(dx: Int, dy: Int)
+        fun onMouseButton(button: Int, isDown: Boolean)
+    }
+
     private data class BinderInjector(
         val iInputManager: Any,
         val method: Method,
@@ -90,6 +95,25 @@ class ShizukuBridge(private val context: Context) {
 
     private val _diagnostics = MutableStateFlow(ShizukuDiagnostics())
     val diagnostics: StateFlow<ShizukuDiagnostics> = _diagnostics.asStateFlow()
+
+    @Volatile
+    private var mouseInputListener: MouseInputListener? = null
+
+    private val remoteMouseCallback = object : IShizukuMouseCallback.Stub() {
+        override fun onMouseMove(dx: Int, dy: Int) {
+            mouseInputListener?.onMouseMove(dx, dy)
+        }
+
+        override fun onMouseButton(button: Int, isDown: Boolean) {
+            mouseInputListener?.onMouseButton(button, isDown)
+        }
+
+        override fun onMouseStatus(message: String?) {
+            if (!message.isNullOrBlank()) {
+                LogBuffer.log(message)
+            }
+        }
+    }
 
     @Volatile
     private var remoteService: IShizukuInputService? = null
@@ -311,6 +335,9 @@ class ShizukuBridge(private val context: Context) {
                     // otherwise explicitly ensure it stays disabled so system IME soft keyboard works.
                     val shouldEnableVk = overlaySessionActive && virtualKeyboardRequested
                     runCatching { proxy.setVirtualKeyboardEnabled(shouldEnableVk) }
+                    if (overlaySessionActive && mouseInputListener != null) {
+                        runCatching { proxy.setMouseCallback(remoteMouseCallback) }
+                    }
                     if (shouldEnableVk) {
                         delay(250L)
                     }
@@ -658,6 +685,16 @@ class ShizukuBridge(private val context: Context) {
      * Passing `false` (e.g., when entering Edit Mode or stopping the overlay) immediately tears down
      * the virtual USB keyboard so Android restores the system on-screen soft keyboard (IME).
      */
+    fun setMouseInputListener(listener: MouseInputListener?) {
+        mouseInputListener = listener
+        val svc = remoteService ?: return
+        bridgeScope.launch {
+            runCatching {
+                svc.setMouseCallback(if (listener != null) remoteMouseCallback else null)
+            }
+        }
+    }
+
     fun setVirtualKeyboardEnabled(enabled: Boolean) {
         virtualKeyboardRequested = enabled
         val svc = remoteService ?: return
@@ -712,6 +749,7 @@ class ShizukuBridge(private val context: Context) {
         // cancellation can NEVER interrupt closing `/dev/uinput` and unbinding UserService.
         val teardownThread = Thread({
             if (svcToTearDown != null) {
+                runCatching { svcToTearDown.setMouseCallback(null) }
                 runCatching { svcToTearDown.releaseAllInputs() }
                 runCatching { svcToTearDown.setVirtualKeyboardEnabled(false) }
             }

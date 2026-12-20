@@ -22,8 +22,10 @@ import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
@@ -105,6 +107,7 @@ import com.example.MainActivity
 import com.example.PojavControlApp
 import com.example.R
 import com.example.input.ControlAccessibilityService
+import com.example.input.ShizukuBridge
 import com.example.input.ShizukuDiagnostics
 import com.example.input.ShizukuStatus
 import com.example.util.LogBuffer
@@ -277,12 +280,24 @@ class FloatingOverlayService :
     private val selectedControlIdsFlowState = MutableStateFlow<Set<String>>(emptySet())
 
     // Tracks whether Camera Cursor virtual touch-drag (pointerId = 9) is active
+    @Volatile
     private var cameraPointerActiveOnSurface: Boolean = false
+    @Volatile
     private var activeCameraTouchAnchorX: Float = 0f
+    @Volatile
     private var activeCameraTouchAnchorY: Float = 0f
     private var lastCameraDeltaUptimeMs: Long = 0L
     private val cameraIdleReleaseRunnable = Runnable {
         handleCameraTouchIdleTimeout()
+    }
+    private val hardwareMouseLock = Any()
+    private var hardwareMouseThread: HandlerThread? = null
+    private var hardwareMouseHandler: Handler? = null
+    private var pendingHardwareMouseDx: Int = 0
+    private var pendingHardwareMouseDy: Int = 0
+    private var hardwareMouseFlushScheduled: Boolean = false
+    private val flushHardwareMouseCameraRunnable = Runnable {
+        flushPendingHardwareMouseCameraMove()
     }
     private var lastObservedCameraLookMode: CameraLookMode? = null
     private var lastObservedCursorMode: CursorMode? = null
@@ -292,10 +307,13 @@ class FloatingOverlayService :
     private var draftProfileId: String? = null
     private var draftControls: MutableList<OverlayControl> = mutableListOf()
 
+    @Volatile
     private var isEditMode: Boolean = false
     private var isToolbarVisible: Boolean = true
+    @Volatile
     private var isHudVisible: Boolean = true
     private var observersStarted: Boolean = false
+    @Volatile
     private var isDestroyed: Boolean = false
     private var lastScreenWidthPx: Int = 0
     private var lastScreenHeightPx: Int = 0
@@ -562,6 +580,8 @@ class FloatingOverlayService :
         }
 
         val requestedEdit = intent?.getBooleanExtra(EXTRA_START_EDIT_MODE, false) ?: false
+        ensureHardwareMouseWorkerStarted()
+        appContainer.shizukuBridge.setMouseInputListener(shizukuMouseInputListener)
         appContainer.shizukuBridge.activateOverlaySession(enableVirtualKeyboard = !requestedEdit)
         _isRunning.value = true
 
@@ -2553,6 +2573,122 @@ class FloatingOverlayService :
         return scaledDx to scaledDy
     }
 
+    private val shizukuMouseInputListener = object : ShizukuBridge.MouseInputListener {
+        override fun onMouseMove(dx: Int, dy: Int) {
+            handleRawHardwareMouseMove(dx, dy)
+        }
+
+        override fun onMouseButton(button: Int, isDown: Boolean) {
+            handlePhysicalMouseButton(button, isDown)
+        }
+    }
+
+    private fun ensureHardwareMouseWorkerStarted(): Handler {
+        synchronized(hardwareMouseLock) {
+            val existing = hardwareMouseHandler
+            if (existing != null && hardwareMouseThread?.isAlive == true) {
+                return existing
+            }
+            val thread = HandlerThread("pc-hw-mouse", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply {
+                start()
+            }
+            val handler = Handler(thread.looper)
+            hardwareMouseThread = thread
+            hardwareMouseHandler = handler
+            return handler
+        }
+    }
+
+    private fun stopHardwareMouseWorker() {
+        val threadToQuit: HandlerThread?
+        synchronized(hardwareMouseLock) {
+            hardwareMouseHandler?.removeCallbacksAndMessages(null)
+            hardwareMouseHandler = null
+            threadToQuit = hardwareMouseThread
+            hardwareMouseThread = null
+            pendingHardwareMouseDx = 0
+            pendingHardwareMouseDy = 0
+            hardwareMouseFlushScheduled = false
+        }
+        runCatching { threadToQuit?.quitSafely() }
+    }
+
+    private fun handleRawHardwareMouseMove(dx: Int, dy: Int) {
+        if (isDestroyed || isEditMode || !isHudVisible) return
+        if (dx == 0 && dy == 0) return
+
+        val settings = settingsFlowState.value
+        if (isMcCursorModeActive()) {
+            val sensX = settings.sensitivityXMultiplier.coerceIn(0.2f, 3.0f)
+            val sensY = settings.sensitivityYMultiplier.coerceIn(0.2f, 3.0f)
+            mcCursorController?.handleExternalMouseMove(dx * sensX, dy * sensY)
+            return
+        }
+
+        if (!isCameraCursorModeActive()) return
+
+        var shouldPost = false
+        val worker = synchronized(hardwareMouseLock) {
+            pendingHardwareMouseDx += dx
+            pendingHardwareMouseDy += dy
+            if (!hardwareMouseFlushScheduled) {
+                hardwareMouseFlushScheduled = true
+                shouldPost = true
+            }
+            hardwareMouseHandler
+        } ?: ensureHardwareMouseWorkerStarted()
+
+        if (shouldPost) {
+            worker.post(flushHardwareMouseCameraRunnable)
+        }
+    }
+
+    private fun flushPendingHardwareMouseCameraMove() {
+        val dx: Int
+        val dy: Int
+        synchronized(hardwareMouseLock) {
+            hardwareMouseFlushScheduled = false
+            dx = pendingHardwareMouseDx
+            dy = pendingHardwareMouseDy
+            pendingHardwareMouseDx = 0
+            pendingHardwareMouseDy = 0
+        }
+        if (isDestroyed || isEditMode || !isHudVisible || !isCameraCursorModeActive()) return
+        if (dx == 0 && dy == 0) return
+
+        val appContainer = PermissionGuards.safeAppContainer(this) ?: return
+        val settings = settingsFlowState.value
+        val (scaledDx, scaledDy) = scaleCursorDelta(dx.toFloat(), dy.toFloat(), settings)
+        if (scaledDx == 0f && scaledDy == 0f) return
+
+        val (sw, sh) = cachedScreenDimensionsPx()
+        val w = sw.coerceAtLeast(100).toFloat()
+        val h = sh.coerceAtLeast(100).toFloat()
+        val (anchorX, anchorY) = resolveUnobstructedGamePoint(w * 0.72f, h * 0.48f)
+        val minX = (w * 0.35f).coerceAtMost(anchorX)
+        val maxX = (w - 32f).coerceAtLeast(anchorX)
+        val minY = (h * 0.12f).coerceAtLeast(24f).coerceAtMost(anchorY)
+        val maxY = (h * 0.88f).coerceAtLeast(anchorY)
+
+        activeCameraTouchAnchorX = anchorX
+        activeCameraTouchAnchorY = anchorY
+        val injected = appContainer.shizukuBridge.injectCameraTouchDragDelta(
+            dx = scaledDx,
+            dy = scaledDy,
+            anchorX = anchorX,
+            anchorY = anchorY,
+            minX = minX,
+            maxX = maxX,
+            minY = minY,
+            maxY = maxY
+        )
+        if (injected) {
+            cameraPointerActiveOnSurface = true
+            mainHandler.removeCallbacks(cameraIdleReleaseRunnable)
+            mainHandler.postDelayed(cameraIdleReleaseRunnable, CAMERA_TOUCH_IDLE_RELEASE_MS)
+        }
+    }
+
     private fun moveVirtualCursorBy(smoothedDx: Float, smoothedDy: Float) {
         if (isDestroyed || !shouldShowVirtualCursor()) return
         val settings = settingsFlowState.value
@@ -3595,8 +3731,10 @@ class FloatingOverlayService :
             dispatcher.releaseAllAndAwait(timeoutMs = 180L)
 
             // Disconnect virtual USB HID keyboard & tear down Shizuku UserService session
+            appContainer.shizukuBridge.setMouseInputListener(null)
             appContainer.shizukuBridge.disconnectOverlaySession(awaitTeardownMs = 250L)
         }
+        stopHardwareMouseWorker()
 
         restoreAllCursorHoverPassThroughControls()
         restoreTemporaryClickPassThroughWindows()
