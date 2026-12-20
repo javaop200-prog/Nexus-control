@@ -131,20 +131,22 @@ class ShizukuMouseReader(
             val trimmed = line.trim()
             if (trimmed.isEmpty()) return
 
-            val tokens = trimmed.split(WHITESPACE_REGEX)
+            val rawTokens = trimmed.split(WHITESPACE_REGEX)
+            if (rawTokens.isEmpty()) return
+
             var typeIdx = -1
-            for (i in tokens.indices) {
-                val tok = tokens[i]
+            for (i in rawTokens.indices) {
+                val tok = rawTokens[i].removeSuffix(":")
                 if (tok == "EV_REL" || tok == "EV_KEY" || tok == "EV_SYN") {
                     typeIdx = i
                     break
                 }
             }
-            if (typeIdx < 0 || typeIdx + 1 >= tokens.size) return
+            if (typeIdx < 0 || typeIdx + 1 >= rawTokens.size) return
 
-            val eventType = tokens[typeIdx]
-            val eventCode = tokens[typeIdx + 1]
-            val eventValue = if (typeIdx + 2 < tokens.size) tokens[typeIdx + 2] else ""
+            val eventType = rawTokens[typeIdx].removeSuffix(":")
+            val eventCode = rawTokens[typeIdx + 1].removeSuffix(":")
+            val eventValue = if (typeIdx + 2 < rawTokens.size) rawTokens[typeIdx + 2].removeSuffix(":") else ""
 
             if (!firstEventReported && (eventType == "EV_REL" || eventType == "EV_KEY")) {
                 firstEventReported = true
@@ -159,7 +161,7 @@ class ShizukuMouseReader(
                     }
                 }
                 "EV_SYN" -> {
-                    if (eventCode == "SYN_REPORT" && (pendingDx != 0 || pendingDy != 0)) {
+                    if ((eventCode == "SYN_REPORT" || eventCode == "0000") && (pendingDx != 0 || pendingDy != 0)) {
                         val dx = pendingDx
                         val dy = pendingDy
                         pendingDx = 0
@@ -169,7 +171,7 @@ class ShizukuMouseReader(
                 }
                 "EV_KEY" -> {
                     val buttonMask = when (eventCode) {
-                        "BTN_LEFT" -> MotionEvent.BUTTON_PRIMARY
+                        "BTN_LEFT", "BTN_MOUSE" -> MotionEvent.BUTTON_PRIMARY
                         "BTN_RIGHT" -> MotionEvent.BUTTON_SECONDARY
                         "BTN_MIDDLE" -> MotionEvent.BUTTON_TERTIARY
                         else -> 0
@@ -192,13 +194,20 @@ class ShizukuMouseReader(
          * into signed 32-bit Kotlin [Int] values without overflowing `String.toInt(16)`.
          */
         fun parseSignedHexInt32(rawHex: String): Int {
-            val cleaned = rawHex.trim().removePrefix("0x").removePrefix("0X")
+            val cleaned = rawHex.trim()
+                .removeSuffix(":")
+                .removePrefix("0x")
+                .removePrefix("0X")
             if (cleaned.isEmpty()) return 0
-            return runCatching { cleaned.toLong(16).toInt() }.getOrDefault(0)
+            return try {
+                cleaned.toLong(16).toInt()
+            } catch (_: Throwable) {
+                0
+            }
         }
 
         fun parseKeyDownValue(rawValue: String): Boolean? {
-            return when (rawValue.trim().uppercase()) {
+            return when (rawValue.trim().removeSuffix(":").uppercase()) {
                 "DOWN", "1", "00000001", "0001" -> true
                 "UP", "0", "00000000", "0000" -> false
                 else -> null

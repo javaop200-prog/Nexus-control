@@ -136,6 +136,7 @@ import com.example.ui.theme.StatusAmber
 import com.example.ui.theme.StatusCrimson
 import com.example.ui.theme.StatusEmerald
 import com.example.ui.theme.TacticalAzure
+import java.util.concurrent.atomic.AtomicInteger
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.springPressScale
@@ -296,6 +297,8 @@ class FloatingOverlayService :
     private var pendingHardwareMouseDx: Int = 0
     private var pendingHardwareMouseDy: Int = 0
     private var hardwareMouseFlushScheduled: Boolean = false
+    private val loggedMouseMoveCount = AtomicInteger(0)
+    private val loggedMouseButtonCount = AtomicInteger(0)
     private val flushHardwareMouseCameraRunnable = Runnable {
         flushPendingHardwareMouseCameraMove()
     }
@@ -580,6 +583,8 @@ class FloatingOverlayService :
         }
 
         val requestedEdit = intent?.getBooleanExtra(EXTRA_START_EDIT_MODE, false) ?: false
+        loggedMouseMoveCount.set(0)
+        loggedMouseButtonCount.set(0)
         ensureHardwareMouseWorkerStarted()
         appContainer.shizukuBridge.setMouseInputListener(shizukuMouseInputListener)
         appContainer.shizukuBridge.activateOverlaySession(enableVirtualKeyboard = !requestedEdit)
@@ -2328,7 +2333,7 @@ class FloatingOverlayService :
 
     private fun handlePhysicalMouseButton(buttonMask: Int, pressed: Boolean) {
         if (isDestroyed || isEditMode || !isHudVisible) return
-        if (shouldShowVirtualCursor() && isMcCursorModeActive()) {
+        if (isMcCursorModeActive()) {
             if (mcCursorController?.handleExternalMouseButton(buttonMask, pressed) == true) {
                 return
             }
@@ -2575,10 +2580,24 @@ class FloatingOverlayService :
 
     private val shizukuMouseInputListener = object : ShizukuBridge.MouseInputListener {
         override fun onMouseMove(dx: Int, dy: Int) {
+            if (isDestroyed || isEditMode || !isHudVisible) return
+            if (dx == 0 && dy == 0) return
+            val isMc = isMcCursorModeActive()
+            if (loggedMouseMoveCount.getAndIncrement() < 3) {
+                LogBuffer.log("MouseMove: dx=$dx dy=$dy mode=${if (isMc) "M-C" else "M-A"}")
+            }
             handleRawHardwareMouseMove(dx, dy)
         }
 
         override fun onMouseButton(button: Int, isDown: Boolean) {
+            if (isDestroyed || isEditMode || !isHudVisible) return
+            val isMc = isMcCursorModeActive()
+            if (isDown &&
+                (button == MotionEvent.BUTTON_PRIMARY || button == MotionEvent.BUTTON_SECONDARY) &&
+                loggedMouseButtonCount.getAndIncrement() < 5
+            ) {
+                LogBuffer.log("MouseBtn: btn=$button down=$isDown mode=${if (isMc) "M-C" else "M-A"}")
+            }
             handlePhysicalMouseButton(button, isDown)
         }
     }
@@ -2621,11 +2640,12 @@ class FloatingOverlayService :
         if (isMcCursorModeActive()) {
             val sensX = settings.sensitivityXMultiplier.coerceIn(0.2f, 3.0f)
             val sensY = settings.sensitivityYMultiplier.coerceIn(0.2f, 3.0f)
-            mcCursorController?.handleExternalMouseMove(dx * sensX, dy * sensY)
+            mainHandler.post {
+                if (isDestroyed || isEditMode || !isHudVisible || !isMcCursorModeActive()) return@post
+                mcCursorController?.handleExternalMouseMove(dx * sensX, dy * sensY)
+            }
             return
         }
-
-        if (!isCameraCursorModeActive()) return
 
         var shouldPost = false
         val worker = synchronized(hardwareMouseLock) {
@@ -2653,7 +2673,7 @@ class FloatingOverlayService :
             pendingHardwareMouseDx = 0
             pendingHardwareMouseDy = 0
         }
-        if (isDestroyed || isEditMode || !isHudVisible || !isCameraCursorModeActive()) return
+        if (isDestroyed || isEditMode || !isHudVisible || isMcCursorModeActive()) return
         if (dx == 0 && dy == 0) return
 
         val appContainer = PermissionGuards.safeAppContainer(this) ?: return
