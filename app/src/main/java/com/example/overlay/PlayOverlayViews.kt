@@ -1884,57 +1884,14 @@ class FullScreenVirtualMouseSurfaceView(
     }
 
     init {
-        isFocusable = true
-        isFocusableInTouchMode = true
+        isFocusable = false
+        isFocusableInTouchMode = false
         setBackgroundColor(Color.TRANSPARENT)
         setWillNotDraw(true)
         setOnTouchListener { _, event -> handleSurfaceTouch(event) }
     }
 
-    fun setPointerCaptureEnabled(enabled: Boolean) {
-        pointerCaptureEnabled = enabled
-        isFocusable = enabled
-        isFocusableInTouchMode = enabled
-        if (enabled) {
-            if (isAttachedToWindow && hasWindowFocus()) {
-                requestFocus()
-                requestCaptureSafely()
-            }
-        } else {
-            releaseCaptureSafely()
-            clearFocus()
-        }
-    }
-
-    private fun requestCaptureSafely() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isAttachedToWindow && hasWindowFocus()) {
-            runCatching { requestPointerCapture() }
-        }
-    }
-
-    private fun releaseCaptureSafely() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            runCatching {
-                if (hasPointerCapture()) {
-                    releasePointerCapture()
-                }
-            }
-        }
-    }
-
-    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-        super.onWindowFocusChanged(hasWindowFocus)
-        if (hasWindowFocus && pointerCaptureEnabled) {
-            requestFocus()
-            requestCaptureSafely()
-        } else if (!hasWindowFocus) {
-            releaseCaptureSafely()
-            lastCapturedSampleTimeMs = 0L
-        }
-    }
-
     override fun onDetachedFromWindow() {
-        releaseCaptureSafely()
         stopVsyncLoop()
         lastCapturedSampleTimeMs = 0L
         motionProcessor.reset()

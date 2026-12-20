@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.DeadObjectException
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
@@ -17,6 +18,7 @@ import android.view.InputEvent
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.widget.Toast
 import com.example.BuildConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -103,6 +105,15 @@ class ShizukuBridge(private val context: Context) {
     @Volatile
     var lastInjectError: String? = null
         private set
+
+    @Volatile
+    var lastInjectStatus: String = "IDLE"
+        private set
+
+    @Volatile
+    private var lastInjectStatusToastMs: Long = 0L
+
+    private val mainUiHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var reconnectJob: Job? = null
@@ -1660,76 +1671,49 @@ class ShizukuBridge(private val context: Context) {
         return null
     }
 
-    private fun createDirectBinderInjector(): BinderInjector? {
-        val errors = ArrayList<String>(3)
+    private fun reportInjectStatusThrottled(statusText: String, isError: Boolean) {
+        lastInjectStatus = statusText
+        val now = SystemClock.uptimeMillis()
+        if (now - lastInjectStatusToastMs < INJECT_STATUS_THROTTLE_MS) return
+        lastInjectStatusToastMs = now
+        if (isError) {
+            _diagnostics.update { it.copy(lastError = statusText) }
+        }
+        mainUiHandler.post {
+            runCatching {
+                Toast.makeText(context, "Shizuku: $statusText", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
-        // Strategy 1: Shizuku SystemServiceHelper -> ShizukuBinderWrapper -> IInputManager
-        runCatching {
+    private fun createDirectBinderInjector(): BinderInjector? {
+        return try {
             val rawBinder = SystemServiceHelper.getSystemService("input")
-                ?: throw IllegalStateException("SystemServiceHelper returned null for 'input'")
+                ?: throw IllegalStateException("SystemServiceHelper('input') null")
             val wrapped = ShizukuBinderWrapper(rawBinder)
             val stubClass = Class.forName("android.hardware.input.IInputManager\$Stub")
             val asInterface = stubClass.getMethod("asInterface", IBinder::class.java)
             val iInputManager = asInterface.invoke(null, wrapped)
-                ?: throw IllegalStateException("IInputManager.Stub.asInterface returned null")
+                ?: throw IllegalStateException("IInputManager.Stub.asInterface null")
             buildBinderInjector(iInputManager)
-                ?: throw NoSuchMethodException("No injectInputEvent method on IInputManager")
-        }.onSuccess { return it }
-            .onFailure { err ->
-                val root = err.cause ?: err
-                errors.add("SystemServiceHelper: ${root.javaClass.simpleName}: ${root.message}")
-            }
-
-        // Strategy 2: android.os.ServiceManager.getService("input") -> ShizukuBinderWrapper -> IInputManager
-        runCatching {
-            val smClass = Class.forName("android.os.ServiceManager")
-            val getService = smClass.getMethod("getService", String::class.java)
-            val rawBinder = getService.invoke(null, "input") as? IBinder
-                ?: throw IllegalStateException("ServiceManager.getService('input') returned null")
-            val binder: IBinder = runCatching { ShizukuBinderWrapper(rawBinder) }.getOrDefault(rawBinder)
-            val stubClass = Class.forName("android.hardware.input.IInputManager\$Stub")
-            val asInterface = stubClass.getMethod("asInterface", IBinder::class.java)
-            val iInputManager = asInterface.invoke(null, binder)
-                ?: throw IllegalStateException("IInputManager.Stub.asInterface(ServiceManager) returned null")
-            buildBinderInjector(iInputManager)
-                ?: throw NoSuchMethodException("No injectInputEvent method on ServiceManager IInputManager")
-        }.onSuccess { return it }
-            .onFailure { err ->
-                val root = err.cause ?: err
-                errors.add("ServiceManager: ${root.javaClass.simpleName}: ${root.message}")
-            }
-
-        // Strategy 3: android.hardware.input.InputManagerGlobal.getInstance() fallback (Android 14–16)
-        runCatching {
-            val imgClass = Class.forName("android.hardware.input.InputManagerGlobal")
-            val instance = imgClass.getMethod("getInstance").invoke(null)
-                ?: throw IllegalStateException("InputManagerGlobal.getInstance() returned null")
-            buildBinderInjector(instance)?.let { return it }
-            val mImField = imgClass.getDeclaredField("mIm").apply { isAccessible = true }
-            val mIm = mImField.get(instance)
-                ?: throw IllegalStateException("InputManagerGlobal.mIm is null")
-            buildBinderInjector(mIm)
-                ?: throw NoSuchMethodException("No injectInputEvent method on InputManagerGlobal.mIm")
-        }.onSuccess { return it }
-            .onFailure { err ->
-                val root = err.cause ?: err
-                errors.add("InputManagerGlobal: ${root.javaClass.simpleName}: ${root.message}")
-            }
-
-        val combined = errors.joinToString(" | ")
-        lastInjectError = "createDirectBinderInjector failed: $combined"
-        Log.e("ShizukuInject", lastInjectError!!)
-        return null
+                ?: throw NoSuchMethodException("IInputManager.injectInputEvent missing")
+        } catch (err: Throwable) {
+            val root = err.cause ?: err
+            val msg = "${root.javaClass.simpleName}: ${root.message}"
+            lastInjectError = msg
+            Log.e("ShizukuInject", "createDirectBinderInjector failed: $msg", root)
+            reportInjectStatusThrottled(root.javaClass.simpleName, isError = true)
+            null
+        }
     }
 
     private fun invokeBinderInject(injector: BinderInjector, event: InputEvent): Boolean {
-        return runCatching {
-            runCatching {
-                setDisplayIdMethod?.invoke(event, Display.DEFAULT_DISPLAY)
-            }.onFailure { err ->
-                val root = err.cause ?: err
-                Log.w("ShizukuInject", "setDisplayId(0) skipped: ${root.javaClass.simpleName}: ${root.message}")
-            }
+        try {
+            setDisplayIdMethod?.invoke(event, Display.DEFAULT_DISPLAY)
+        } catch (_: Throwable) {
+            // Isolated so a missing or hidden setDisplayId(0) method never aborts injection.
+        }
+        return try {
             val res = if (injector.argCount == 3) {
                 injector.method.invoke(injector.iInputManager, event, INJECT_INPUT_EVENT_MODE_ASYNC, INVALID_UID)
             } else {
@@ -1738,17 +1722,20 @@ class ShizukuBridge(private val context: Context) {
             val ok = (res as? Boolean) ?: true
             if (ok) {
                 lastInjectError = null
+                lastInjectStatus = "OK"
             } else {
                 val msg = "injectInputEvent returned false (${event.javaClass.simpleName})"
                 lastInjectError = msg
                 Log.e("ShizukuInject", msg)
+                reportInjectStatusThrottled("injectInputEvent=false", isError = true)
             }
             ok
-        }.onFailure { err ->
+        } catch (err: Throwable) {
             val root = err.cause ?: err
             val msg = "${root.javaClass.simpleName}: ${root.message}"
             lastInjectError = msg
             Log.e("ShizukuInject", "injectInputEvent failed: $msg", root)
+            reportInjectStatusThrottled(root.javaClass.simpleName, isError = true)
             val fatal = root is DeadObjectException ||
                 root is SecurityException ||
                 root is IllegalArgumentException ||
@@ -1757,7 +1744,8 @@ class ShizukuBridge(private val context: Context) {
             if (fatal) {
                 directBinderInjector = null
             }
-        }.getOrDefault(false)
+            false
+        }
     }
 
     private fun dispatchBinderSinglePointerLocked(
@@ -2236,6 +2224,7 @@ class ShizukuBridge(private val context: Context) {
         const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 4201
         private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
+        private const val INJECT_STATUS_THROTTLE_MS = 3000L
         private const val INVALID_UID = -1
         private const val MOUSE_DEVICE_ID = 0
         private const val CAMERA_POINTER_ID = 0

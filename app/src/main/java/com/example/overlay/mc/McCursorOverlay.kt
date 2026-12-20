@@ -322,54 +322,11 @@ class McTouchInputSurfaceView(
     private var lastSampleTimeMs: Long = 0L
     private var vsyncActive: Boolean = false
     private var leftDragHoldActive: Boolean = false
-    private var pointerCaptureEnabled: Boolean = false
     private var lastCapturedSampleTimeMs: Long = 0L
 
     init {
-        isFocusable = true
-        isFocusableInTouchMode = true
-    }
-
-    fun setPointerCaptureEnabled(enabled: Boolean) {
-        pointerCaptureEnabled = enabled
-        isFocusable = enabled
-        isFocusableInTouchMode = enabled
-        if (enabled) {
-            if (isAttachedToWindow && hasWindowFocus()) {
-                requestFocus()
-                requestCaptureSafely()
-            }
-        } else {
-            releaseCaptureSafely()
-            clearFocus()
-        }
-    }
-
-    private fun requestCaptureSafely() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isAttachedToWindow && hasWindowFocus()) {
-            runCatching { requestPointerCapture() }
-        }
-    }
-
-    private fun releaseCaptureSafely() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            runCatching {
-                if (hasPointerCapture()) {
-                    releasePointerCapture()
-                }
-            }
-        }
-    }
-
-    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-        super.onWindowFocusChanged(hasWindowFocus)
-        if (hasWindowFocus && pointerCaptureEnabled) {
-            requestFocus()
-            requestCaptureSafely()
-        } else if (!hasWindowFocus) {
-            releaseCaptureSafely()
-            lastCapturedSampleTimeMs = 0L
-        }
+        isFocusable = false
+        isFocusableInTouchMode = false
     }
 
     private val twoFingerWindowRunnable = Runnable {
@@ -803,7 +760,6 @@ class McTouchInputSurfaceView(
     }
 
     override fun onDetachedFromWindow() {
-        releaseCaptureSafely()
         resetGestureState()
         mainHandler.removeCallbacksAndMessages(null)
         super.onDetachedFromWindow()
@@ -817,18 +773,11 @@ class McTouchInputSurfaceView(
     }
 
     companion object {
-        fun buildWindowParams(
-            passThrough: Boolean,
-            enablePointerCapture: Boolean = false
-        ): WindowManager.LayoutParams {
-            var flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+        fun buildWindowParams(@Suppress("UNUSED_PARAMETER") passThrough: Boolean = true): WindowManager.LayoutParams {
+            val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-            if (passThrough || enablePointerCapture) {
-                flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-            }
-            if (!enablePointerCapture) {
-                flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-            }
             return WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
