@@ -82,8 +82,8 @@ class ShizukuInputUserService(
 
     override fun setMouseCallback(callback: IShizukuMouseCallback?) {
         synchronized(mouseDaemonLock) {
-            val prevBinder = mouseCallback?.asBinder()
-            val nextBinder = callback?.asBinder()
+            val prevBinder = runCatching { mouseCallback?.asBinder() }.getOrNull()
+            val nextBinder = runCatching { callback?.asBinder() }.getOrNull()
             mouseCallback = callback
             if (callback == null) {
                 mouseDaemon?.stop()
@@ -92,7 +92,7 @@ class ShizukuInputUserService(
             }
             val existing = mouseDaemon
             // If callback binder changed (e.g., FloatingOverlayService restarted) or daemon died,
-            // kill the old `getevent -l` process and launch a single clean instance.
+            // stop the old mouse daemon and launch a single clean instance.
             if (existing == null || !existing.isRunning() || prevBinder !== nextBinder) {
                 runCatching { existing?.stop() }
                 val fresh = RawMouseDaemon(

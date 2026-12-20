@@ -2,11 +2,14 @@ package com.example.input
 
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
 import java.util.LinkedHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Pure, JVM-testable active pointer table that builds a SINGLE combined multi-touch
@@ -327,6 +330,24 @@ class UnifiedPointerEngine(
         handler.post { releaseAllOnThread() }
     }
 
+    fun releaseAllAndAwait(timeoutMs: Long = 150L) {
+        if (Looper.myLooper() == pointerThread.looper) {
+            releaseAllOnThread()
+            return
+        }
+        val latch = CountDownLatch(1)
+        val posted = handler.post {
+            try {
+                releaseAllOnThread()
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (posted) {
+            runCatching { latch.await(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS) }
+        }
+    }
+
     fun shutdown() {
         handler.post {
             releaseAllOnThread()
@@ -337,8 +358,9 @@ class UnifiedPointerEngine(
     private fun downOnThread(pointerId: Int, x: Float, y: Float): Boolean {
         pendingReleaseRunnables.remove(pointerId)?.let {
             handler.removeCallbacks(it)
-            // Flush prior delayed release before starting fresh tap so games see a clean UP+DOWN edge.
-            upNowOnThread(pointerId, x, y)
+            // Flush prior delayed release at its own position before starting a fresh tap.
+            val prevPos = table.currentPosition(pointerId)
+            upNowOnThread(pointerId, prevPos?.first ?: x, prevPos?.second ?: y)
         }
         val now = SystemClock.uptimeMillis()
         val ev = table.down(pointerId, x, y, now) ?: return false

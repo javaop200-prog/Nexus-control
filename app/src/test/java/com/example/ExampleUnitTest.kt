@@ -7,10 +7,13 @@ import androidx.compose.ui.graphics.Color
 import com.example.data.ProfileJsonSerializer
 import com.example.input.InputDispatcher
 import com.example.input.KeyEventMetadata
+import com.example.input.MonitorMotionTracker
 import com.example.input.RawMouseDaemon
 import com.example.input.UnifiedPointerEngine
 import com.example.input.UnifiedPointerTable
 import com.example.input.executeMacroSequence
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import com.example.model.AppTheme
 import com.example.model.CameraLookMode
 import com.example.model.ControlProfile
@@ -254,41 +257,51 @@ class ExampleUnitTest {
         )
     }
 
-    @Test
-    fun rawMouseDaemonIgnoresEvAbsParsesSignedHexAndLogsFirstThreeRawLines() {
-        assertEquals(-1, RawMouseDaemon.parseSignedHexInt32("ffffffff"))
-        assertEquals(-5, RawMouseDaemon.parseSignedHexInt32("fffffffb"))
-        assertEquals(12, RawMouseDaemon.parseSignedHexInt32("0000000c"))
+    private fun encodeInputEvent(is64Bit: Boolean, type: Int, code: Int, value: Int): ByteBuffer {
+        val size = if (is64Bit) RawMouseDaemon.PACKET_SIZE_64 else RawMouseDaemon.PACKET_SIZE_32
+        val typeOff = if (is64Bit) 16 else 8
+        val codeOff = if (is64Bit) 18 else 10
+        val valOff = if (is64Bit) 20 else 12
+        return ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(typeOff, type.toShort())
+            putShort(codeOff, code.toShort())
+            putInt(valOff, value)
+        }
+    }
 
-        val parser = RawMouseDaemon.LineParser()
+    @Test
+    fun binaryInputEventParser64BitIgnoresEvAbsAndAccumulatesMouseDeltas() {
+        val parser = RawMouseDaemon.BinaryInputEventParser(is64Bit = true)
+        assertEquals(24, parser.packetSize)
         val rawLogs = mutableListOf<String>()
         val moves = mutableListOf<Pair<Int, Int>>()
         val buttons = mutableListOf<Pair<Int, Boolean>>()
 
-        val sampleLines = listOf(
-            "/dev/input/event1: EV_ABS       ABS_MT_POSITION_X    00000400",
-            "/dev/input/event1: EV_ABS       ABS_MT_POSITION_Y    00000200",
-            "/dev/input/event4: EV_REL       REL_X                fffffffd            ",
-            "/dev/input/event4: EV_REL       REL_X                ffffffff            ",
-            "/dev/input/event4: EV_REL       REL_Y                00000007            ",
-            "/dev/input/event4: EV_SYN       SYN_REPORT           00000000            ",
-            "/dev/input/event4: EV_KEY       BTN_LEFT             DOWN                ",
-            "/dev/input/event4: EV_KEY       BTN_LEFT             UP                  ",
-            "/dev/input/event4: EV_KEY       BTN_RIGHT            00000001            ",
-            "/dev/input/event4: EV_KEY       BTN_RIGHT            00000000            "
+        val packets = listOf(
+            encodeInputEvent(true, RawMouseDaemon.EV_ABS, 53, 1024),
+            encodeInputEvent(true, RawMouseDaemon.EV_ABS, 54, 512),
+            encodeInputEvent(true, RawMouseDaemon.EV_REL, RawMouseDaemon.REL_X, -3),
+            encodeInputEvent(true, RawMouseDaemon.EV_REL, RawMouseDaemon.REL_X, -1),
+            encodeInputEvent(true, RawMouseDaemon.EV_REL, RawMouseDaemon.REL_Y, 7),
+            encodeInputEvent(true, RawMouseDaemon.EV_SYN, RawMouseDaemon.SYN_REPORT, 0),
+            encodeInputEvent(true, RawMouseDaemon.EV_KEY, RawMouseDaemon.BTN_LEFT, 1),
+            encodeInputEvent(true, RawMouseDaemon.EV_KEY, RawMouseDaemon.BTN_LEFT, 2), // autorepeat ignored
+            encodeInputEvent(true, RawMouseDaemon.EV_KEY, RawMouseDaemon.BTN_LEFT, 0),
+            encodeInputEvent(true, RawMouseDaemon.EV_KEY, RawMouseDaemon.BTN_RIGHT, 1),
+            encodeInputEvent(true, RawMouseDaemon.EV_KEY, RawMouseDaemon.BTN_RIGHT, 0)
         )
 
-        for (line in sampleLines) {
-            parser.feedLine(
-                line = line,
-                onRawSample = { rawLogs.add(it) },
+        for (pkt in packets) {
+            parser.feedPacket(
+                buffer = pkt,
+                onRawMouse = { t, c, v -> rawLogs.add("t=$t c=$c v=$v") },
                 onMove = { dx, dy -> moves.add(dx to dy) },
                 onButton = { btn, down -> buttons.add(btn to down) }
             )
         }
 
-        assertEquals(3, rawLogs.size)
-        assertTrue(rawLogs.all { it.startsWith("V2_RAW_MOUSE: ") && !it.contains("EV_ABS") })
+        assertEquals(7, rawLogs.size)
+        assertTrue(rawLogs.none { it.startsWith("t=3 ") })
         assertEquals(listOf(-4 to 7), moves)
         assertEquals(
             listOf(
@@ -712,43 +725,59 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun rawMouseDaemonHandlesHexPrefixesNegativeDeltasAndBtnMouse() {
-        assertEquals(-1, RawMouseDaemon.parseSignedHexInt32("0xffffffff"))
-        assertEquals(-12, RawMouseDaemon.parseSignedHexInt32("-12"))
-        assertEquals(null, RawMouseDaemon.parseSignedHexInt32(""))
-        assertEquals(null, RawMouseDaemon.parseSignedHexInt32("0x"))
+    fun binaryInputEventParser32BitAndMonitorMotionTrackerWorkAccurately() {
+        val parser32 = RawMouseDaemon.BinaryInputEventParser(is64Bit = false)
+        assertEquals(16, parser32.packetSize)
+        val moves32 = mutableListOf<Pair<Int, Int>>()
+        val buttons32 = mutableListOf<Pair<Int, Boolean>>()
 
-        val parser = RawMouseDaemon.LineParser()
-        val rawLogs = mutableListOf<String>()
-        val moves = mutableListOf<Pair<Int, Int>>()
-        val buttons = mutableListOf<Pair<Int, Boolean>>()
-
-        val sampleLines = listOf(
-            "/dev/input/event4: EV_KEY       BTN_MOUSE            00000001",
-            "/dev/input/event4: EV_REL       REL_X                0000000a",
-            "/dev/input/event4: EV_REL       REL_Y                fffffff6",
-            "/dev/input/event4: EV_SYN       SYN_REPORT           00000000",
-            "/dev/input/event4: EV_KEY       BTN_MOUSE            00000000",
-            "/dev/input/event4: EV_SYN       SYN_REPORT           00000000"
+        val packets32 = listOf(
+            encodeInputEvent(false, RawMouseDaemon.EV_REL, RawMouseDaemon.REL_X, 10),
+            encodeInputEvent(false, RawMouseDaemon.EV_REL, RawMouseDaemon.REL_Y, -10),
+            encodeInputEvent(false, RawMouseDaemon.EV_SYN, RawMouseDaemon.SYN_REPORT, 0),
+            encodeInputEvent(false, RawMouseDaemon.EV_KEY, RawMouseDaemon.BTN_LEFT, 1),
+            encodeInputEvent(false, RawMouseDaemon.EV_KEY, RawMouseDaemon.BTN_LEFT, 0)
         )
-
-        for (line in sampleLines) {
-            parser.feedLine(
-                line = line,
-                onRawSample = { rawLogs.add(it) },
-                onMove = { dx, dy -> moves.add(dx to dy) },
-                onButton = { btn, down -> buttons.add(btn to down) }
+        for (pkt in packets32) {
+            parser32.feedPacket(
+                buffer = pkt,
+                onRawMouse = { _, _, _ -> },
+                onMove = { dx, dy -> moves32.add(dx to dy) },
+                onButton = { btn, down -> buttons32.add(btn to down) }
             )
         }
-
-        assertEquals(3, rawLogs.size)
-        assertEquals(listOf(10 to -10), moves)
+        assertEquals(listOf(10 to -10), moves32)
         assertEquals(
             listOf(
                 MotionEvent.BUTTON_PRIMARY to true,
                 MotionEvent.BUTTON_PRIMARY to false
             ),
-            buttons
+            buttons32
+        )
+
+        val tracker = MonitorMotionTracker()
+        val rawLogs = mutableListOf<String>()
+        val monMoves = mutableListOf<Pair<Int, Int>>()
+        val monButtons = mutableListOf<Pair<Int, Boolean>>()
+
+        // Initial position sample seeds lastX/lastY
+        tracker.feed(MotionEvent.ACTION_HOVER_MOVE, 100f, 200f, 0f, 0f, 0, rawLogs::add, { dx, dy -> monMoves.add(dx to dy) }, { b, d -> monButtons.add(b to d) })
+        // Fallback delta from x/y with sub-pixel accumulation
+        tracker.feed(MotionEvent.ACTION_HOVER_MOVE, 100.6f, 200f, 0f, 0f, 0, rawLogs::add, { dx, dy -> monMoves.add(dx to dy) }, { b, d -> monButtons.add(b to d) })
+        tracker.feed(MotionEvent.ACTION_HOVER_MOVE, 101.2f, 201f, 0f, 0f, 0, rawLogs::add, { dx, dy -> monMoves.add(dx to dy) }, { b, d -> monButtons.add(b to d) })
+        // Relative axis takes precedence when non-zero, plus LMB press/release
+        tracker.feed(MotionEvent.ACTION_MOVE, 105f, 205f, 5f, -4f, MotionEvent.BUTTON_PRIMARY, rawLogs::add, { dx, dy -> monMoves.add(dx to dy) }, { b, d -> monButtons.add(b to d) })
+        tracker.feed(MotionEvent.ACTION_UP, 105f, 205f, 0f, 0f, 0, rawLogs::add, { dx, dy -> monMoves.add(dx to dy) }, { b, d -> monButtons.add(b to d) })
+
+        assertEquals(3, rawLogs.size)
+        assertTrue(rawLogs.all { it.startsWith("V2_RAW_MOUSE: mon ") })
+        assertEquals(listOf(1 to 1, 5 to -4), monMoves)
+        assertEquals(
+            listOf(
+                MotionEvent.BUTTON_PRIMARY to true,
+                MotionEvent.BUTTON_PRIMARY to false
+            ),
+            monButtons
         )
     }
 }

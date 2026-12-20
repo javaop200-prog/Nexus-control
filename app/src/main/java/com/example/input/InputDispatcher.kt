@@ -733,12 +733,17 @@ class InputDispatcher(
      * [inputThread] has finished flushing them to Shizuku before tearing down the UserService.
      */
     fun releaseAllAndAwait(timeoutMs: Long = 180L) {
+        val startMs = SystemClock.uptimeMillis()
         releaseAll()
-        if (Looper.myLooper() == inputThread.looper) return
-        val latch = CountDownLatch(1)
-        if (inputHandler.post { latch.countDown() }) {
-            runCatching { latch.await(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS) }
+        if (Looper.myLooper() != inputThread.looper) {
+            val latch = CountDownLatch(1)
+            if (inputHandler.post { latch.countDown() }) {
+                runCatching { latch.await(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS) }
+            }
         }
+        val elapsedMs = (SystemClock.uptimeMillis() - startMs).coerceAtLeast(0L)
+        val remainingMs = (timeoutMs - elapsedMs).coerceAtLeast(40L)
+        unifiedPointerEngine?.releaseAllAndAwait(timeoutMs = remainingMs)
     }
 
     fun clearLogs() {

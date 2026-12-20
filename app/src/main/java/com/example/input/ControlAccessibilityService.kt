@@ -185,7 +185,7 @@ class ControlAccessibilityService : AccessibilityService() {
         minY: Float,
         maxY: Float
     ): Boolean {
-        val dm = resources.displayMetrics
+        val dm = resources?.displayMetrics ?: return false
         val dispMaxX = (dm.widthPixels - 2).coerceAtLeast(2).toFloat()
         val dispMaxY = (dm.heightPixels - 2).coerceAtLeast(2).toFloat()
         val sMinX = minOf(minX, maxX).coerceIn(1f, dispMaxX)

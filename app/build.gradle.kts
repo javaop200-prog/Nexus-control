@@ -1,4 +1,6 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import org.gradle.api.tasks.compile.JavaCompile
+import org.gradle.jvm.tasks.Jar
 
 plugins {
   alias(libs.plugins.android.application)
@@ -95,9 +97,27 @@ secrets {
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
+// Compile-only stubs for hidden framework classes (InputChannel, InputEventReceiver)
+// used strictly by the privileged Shizuku InputMonitor fallback at runtime.
+val compileHiddenStubs = tasks.register<JavaCompile>("compileHiddenStubs") {
+  source(fileTree("src/hiddenStubs/java"))
+  classpath = files(androidComponents.sdkComponents.bootClasspath)
+  destinationDirectory.set(layout.buildDirectory.dir("intermediates/hiddenStubs/classes"))
+  sourceCompatibility = "11"
+  targetCompatibility = "11"
+}
+
+val hiddenStubsJar = tasks.register<Jar>("hiddenStubsJar") {
+  dependsOn(compileHiddenStubs)
+  from(compileHiddenStubs.flatMap { it.destinationDirectory })
+  archiveFileName.set("hidden-stubs.jar")
+  destinationDirectory.set(layout.buildDirectory.dir("intermediates/hiddenStubs"))
+}
+
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.
 dependencies {
+  compileOnly(files(hiddenStubsJar.flatMap { it.archiveFile }))
   implementation(platform(libs.androidx.compose.bom))
   // implementation(platform(libs.firebase.bom))
   // implementation(libs.accompanist.permissions)

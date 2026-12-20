@@ -96,6 +96,13 @@ class ShizukuBridge(private val context: Context) {
     @Volatile
     private var mouseInputListener: MouseInputListener? = null
 
+    @Volatile
+    var onConnectionLost: (() -> Unit)? = null
+
+    @Volatile
+    var activeMouseSource: String = "none"
+        private set
+
     private val remoteMouseCallback = object : IShizukuMouseCallback.Stub() {
         override fun onMouseMove(dx: Int, dy: Int) {
             mouseInputListener?.onMouseMove(dx, dy)
@@ -107,6 +114,12 @@ class ShizukuBridge(private val context: Context) {
 
         override fun onMouseStatus(message: String?) {
             if (!message.isNullOrBlank()) {
+                when {
+                    message.startsWith("V2_DAEMON_STARTED") -> activeMouseSource = "starting"
+                    message.startsWith("V2_DEVINPUT:") && !message.contains("opened=0 ") -> activeMouseSource = "devinput"
+                    message.startsWith("V2_MONITOR_STARTED") -> activeMouseSource = "monitor"
+                    message.startsWith("V2_MONITOR_FAIL") -> activeMouseSource = "failed"
+                }
                 LogBuffer.log(message)
             }
         }
@@ -174,9 +187,12 @@ class ShizukuBridge(private val context: Context) {
     private var linkedRemoteBinder: IBinder? = null
 
     private val remoteDeathRecipient = IBinder.DeathRecipient {
-        unlinkRemoteBinderLocked()
-        remoteService = null
-        isBindingInFlight = false
+        synchronized(bindLock) {
+            unlinkRemoteBinderLocked()
+            remoteService = null
+            isBindingInFlight = false
+        }
+        runCatching { onConnectionLost?.invoke() }
         _diagnostics.update {
             it.copy(
                 activeChannel = "UserService binder died",
@@ -329,6 +345,7 @@ class ShizukuBridge(private val context: Context) {
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
         clearConnections(unbindRemote = false)
+        runCatching { onConnectionLost?.invoke() }
         val installed = isShizukuAppInstalled()
         _status.value = ShizukuStatus.UNAVAILABLE
         _diagnostics.update {
@@ -1031,6 +1048,7 @@ class ShizukuBridge(private val context: Context) {
             val msg = "${root.javaClass.simpleName}: ${root.message}"
             lastInjectError = msg
             Log.e("ShizukuInject", "createDirectBinderInjector failed: $msg", root)
+            LogBuffer.log("createDirectBinderInjector failed: $msg")
             reportInjectStatusThrottled(root.javaClass.simpleName, isError = true)
             null
         }

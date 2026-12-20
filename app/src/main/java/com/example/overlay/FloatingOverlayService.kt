@@ -290,7 +290,9 @@ class FloatingOverlayService :
     private var observersStarted: Boolean = false
     @Volatile
     private var isDestroyed: Boolean = false
+    @Volatile
     private var lastScreenWidthPx: Int = 0
+    @Volatile
     private var lastScreenHeightPx: Int = 0
     private var cachedMaxRefreshRateHz: Float = 60f
     private var lastControlRenderSignature: ControlRenderSignature? = null
@@ -557,6 +559,12 @@ class FloatingOverlayService :
         lastLoggedV2ModeState = null
         isMcLmbHeld = false
         isMcRmbHeld = false
+        appContainer.shizukuBridge.onConnectionLost = {
+            isMcLmbHeld = false
+            isMcRmbHeld = false
+            unifiedPointerEngine?.releaseAll()
+            appContainer.inputDispatcher.releaseAll()
+        }
         appContainer.shizukuBridge.setMouseInputListener(shizukuMouseInputListener)
         appContainer.shizukuBridge.activateOverlaySession(enableVirtualKeyboard = !requestedEdit)
         _isRunning.value = true
@@ -2101,8 +2109,10 @@ class FloatingOverlayService :
             if (settings.cursorMode == CursorMode.VISIBLE && !settings.virtualCursorEnabled) return
 
             val isMc = isMcCursorModeActive()
-            if (loggedMouseMoveCount.getAndIncrement() < 3) {
-                LogBuffer.log("MouseMove: dx=$dx dy=$dy mode=${if (isMc) "M-C" else "M-A"}")
+            if (loggedMouseMoveCount.getAndIncrement() < 5) {
+                val src = PermissionGuards.safeAppContainer(this@FloatingOverlayService)
+                    ?.shizukuBridge?.activeMouseSource ?: "unknown"
+                LogBuffer.log("V2_MOVE: src=$src dx=$dx dy=$dy mode=${if (isMc) "M-C" else "M-A"}")
             }
 
             val (sw, sh) = cachedScreenDimensionsPx()
@@ -2975,10 +2985,13 @@ class FloatingOverlayService :
             dispatcher.releaseAllAndAwait(timeoutMs = 180L)
 
             // Disconnect virtual USB HID keyboard & tear down Shizuku UserService session
+            appContainer.shizukuBridge.onConnectionLost = null
             appContainer.shizukuBridge.setMouseInputListener(null)
             appContainer.shizukuBridge.disconnectOverlaySession(awaitTeardownMs = 250L)
         }
 
+        isMcLmbHeld = false
+        isMcRmbHeld = false
         unifiedPointerEngine?.shutdown()
         unifiedPointerEngine = null
 
