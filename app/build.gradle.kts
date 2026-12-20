@@ -17,6 +17,7 @@ android {
     val baseVersionName = "1.0.0"
     val appVersionCode = providers.gradleProperty("versionCode")
       .orElse(providers.environmentVariable("VERSION_CODE"))
+      .orElse(providers.environmentVariable("GITHUB_RUN_NUMBER"))
       .map { it.trim().toIntOrNull()?.coerceAtLeast(1) ?: baseVersionCode }
       .orElse(baseVersionCode)
       .get()
