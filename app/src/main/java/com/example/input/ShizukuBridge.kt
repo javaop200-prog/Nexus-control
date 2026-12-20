@@ -20,6 +20,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.widget.Toast
 import com.example.BuildConfig
+import com.example.util.LogBuffer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -1735,6 +1736,7 @@ class ShizukuBridge(private val context: Context) {
             val msg = "${root.javaClass.simpleName}: ${root.message}"
             lastInjectError = msg
             Log.e("ShizukuInject", "injectInputEvent failed: $msg", root)
+            LogBuffer.log(root)
             reportInjectStatusThrottled(root.javaClass.simpleName, isError = true)
             val fatal = root is DeadObjectException ||
                 root is SecurityException ||

@@ -1,17 +1,23 @@
 package com.example.overlay
 
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.graphics.Color as AndroidColor
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
 import android.os.Build
@@ -21,6 +27,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.util.TypedValue
 import android.view.Choreographer
 import android.view.Display
 import android.view.Gravity
@@ -28,6 +35,8 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.LocalIndication
@@ -98,6 +107,7 @@ import com.example.R
 import com.example.input.ControlAccessibilityService
 import com.example.input.ShizukuDiagnostics
 import com.example.input.ShizukuStatus
+import com.example.util.LogBuffer
 import com.example.model.CameraLookMode
 import com.example.model.ControlProfile
 import com.example.model.ControlType
@@ -223,6 +233,11 @@ class FloatingOverlayService :
     private var cursorModeToggleView: PlayCursorModeToggleView? = null
     private var cursorModeToggleParams: WindowManager.LayoutParams? = null
     private var pendingCursorModeLiftAfterDrag: Boolean = false
+
+    // Lightweight translucent floating "LOG" debug HUD button & AlertDialog
+    private var debugLogButtonView: TextView? = null
+    private var debugLogButtonParams: WindowManager.LayoutParams? = null
+    private var debugLogDialog: AlertDialog? = null
 
     // Toggleable full-screen touch-to-mouse surface (bottom Z-order, strictly below controls & balls)
     private var virtualCursorBgView: FullScreenVirtualMouseSurfaceView? = null
@@ -394,6 +409,7 @@ class FloatingOverlayService :
                 val rebuilt = rebuildControlWindows()
                 reclampToggleBall()
                 reclampCursorModeToggle()
+                reclampDebugLogButton()
                 if (rebuilt) {
                     ensureToggleBallOnTop()
                 }
@@ -572,6 +588,7 @@ class FloatingOverlayService :
         val rebuilt = rebuildControlWindows()
         reclampToggleBall()
         reclampCursorModeToggle()
+        reclampDebugLogButton()
         if (rebuilt) {
             ensureToggleBallOnTop()
         }
@@ -764,9 +781,10 @@ class FloatingOverlayService :
             detachToolbarWindow()
         }
 
-        // Always keep the native Floating Toggle Ball & Cursor Mode Toggle on top of controls
+        // Always keep the native Floating Toggle Ball, Cursor Mode Toggle & Debug LOG button on top
         ensureToggleBallOnTop()
         syncCursorModeToggleWindow()
+        ensureDebugLogButtonOnTop()
 
         // Pre-attach the non-touchable MC cursor overlay on top of everything once, then toggle visibility in place
         val (sw, sh) = cachedScreenDimensionsPx()
@@ -1076,6 +1094,13 @@ class FloatingOverlayService :
             val mw = if (modeBtn.width > 0) modeBtn.width else (48f * resources.displayMetrics.density).roundToInt()
             val mh = if (modeBtn.height > 0) modeBtn.height else mw
             rects.add(RectF(mp.x.toFloat(), mp.y.toFloat(), (mp.x + mw).toFloat(), (mp.y + mh).toFloat()))
+        }
+        val logBtn = debugLogButtonView
+        val lp = debugLogButtonParams
+        if (logBtn != null && lp != null) {
+            val lw = if (logBtn.width > 0) logBtn.width else (48f * resources.displayMetrics.density).roundToInt()
+            val lh = if (logBtn.height > 0) logBtn.height else lw
+            rects.add(RectF(lp.x.toFloat(), lp.y.toFloat(), (lp.x + lw).toFloat(), (lp.y + lh).toFloat()))
         }
         occlusionRectsSnapshot = rects
         mappedMousePointsSnapshot = mappedPoints
@@ -1652,6 +1677,7 @@ class FloatingOverlayService :
                 safeAddView(existing, existingParams)
             }
             ensureCursorModeToggleOnTop()
+            ensureDebugLogButtonOnTop()
             return
         }
 
@@ -1847,6 +1873,137 @@ class FloatingOverlayService :
         }
         cursorModeToggleView = null
         cursorModeToggleParams = null
+        refreshOcclusionSnapshot()
+    }
+
+    // ==================== FLOATING DEBUG LOG HUD & VIEWER DIALOG ====================
+
+    private fun debugLogButtonAnchorPx(
+        screenW: Int,
+        screenH: Int,
+        btnSizePx: Int,
+        marginPx: Int
+    ): Pair<Int, Int> {
+        val x = (screenW - btnSizePx - marginPx).coerceAtLeast(marginPx)
+        val y = marginPx.coerceIn(0, (screenH - btnSizePx).coerceAtLeast(0))
+        return x to y
+    }
+
+    private fun ensureDebugLogButtonOnTop() {
+        if (isDestroyed || !PermissionGuards.safeCanDrawOverlays(this)) return
+        val existing = debugLogButtonView
+        val existingParams = debugLogButtonParams
+        if (existing != null && existingParams != null) {
+            safeRemoveView(existing)
+            safeAddView(existing, existingParams)
+            return
+        }
+
+        val density = resources.displayMetrics.density
+        val sizePx = (48f * density).roundToInt()
+        val marginPx = (10f * density).roundToInt()
+        val (sw, sh) = cachedScreenDimensionsPx()
+        val (anchorX, anchorY) = debugLogButtonAnchorPx(sw, sh, sizePx, marginPx)
+        val params = createWrapContentOverlayParams(x = anchorX, y = anchorY)
+
+        val button = TextView(this).apply {
+            text = "LOG"
+            contentDescription = "Open error log viewer"
+            setTextColor(AndroidColor.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minWidth = sizePx
+            minHeight = sizePx
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(AndroidColor.argb(145, 18, 22, 30))
+                setStroke((1.5f * density).roundToInt().coerceAtLeast(1), AndroidColor.argb(170, 255, 255, 255))
+            }
+            setOnClickListener {
+                postSafe { showErrorLogDialog() }
+            }
+        }
+
+        debugLogButtonParams = params
+        debugLogButtonView = button
+        safeAddView(button, params)
+        refreshOcclusionSnapshot()
+    }
+
+    private fun reclampDebugLogButton() {
+        val view = debugLogButtonView ?: return
+        val params = debugLogButtonParams ?: return
+        val density = resources.displayMetrics.density
+        val sizePx = (48f * density).roundToInt()
+        val marginPx = (10f * density).roundToInt()
+        val (sw, sh) = getScreenDimensionsPx()
+        val (anchorX, anchorY) = debugLogButtonAnchorPx(sw, sh, sizePx, marginPx)
+        params.x = anchorX
+        params.y = anchorY
+        safeUpdateViewLayout(view, params)
+        refreshOcclusionSnapshot()
+    }
+
+    private fun showErrorLogDialog() {
+        if (isDestroyed || !PermissionGuards.safeCanDrawOverlays(this)) return
+        runCatching { debugLogDialog?.dismiss() }
+        debugLogDialog = null
+
+        val logsText = LogBuffer.getLogs()
+        val density = resources.displayMetrics.density
+        val padPx = (16f * density).roundToInt()
+
+        val textView = TextView(this).apply {
+            text = logsText
+            setTextColor(AndroidColor.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(padPx, padPx / 2, padPx, padPx / 2)
+        }
+        val scrollView = ScrollView(this).apply {
+            addView(textView)
+        }
+
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Nexus Control Error Logs")
+            .setView(scrollView)
+            .setPositiveButton("Copy Log") { _, _ ->
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                clipboard?.setPrimaryClip(ClipData.newPlainText("Nexus Control Error Logs", logsText))
+                Toast.makeText(this, "Error logs copied to clipboard", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Clear") { _, _ ->
+                LogBuffer.clear()
+                Toast.makeText(this, "Logs cleared", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .create()
+
+        dialog.window?.setType(overlayWindowType())
+        dialog.setOnDismissListener {
+            if (debugLogDialog === dialog) {
+                debugLogDialog = null
+            }
+        }
+        debugLogDialog = dialog
+        runCatching { dialog.show() }
+            .onFailure { t ->
+                LogBuffer.log(t)
+                Toast.makeText(this, "Unable to show log dialog: ${t.javaClass.simpleName}", Toast.LENGTH_SHORT).show()
+            }
+    }
+
+    private fun detachDebugLogButton() {
+        runCatching { debugLogDialog?.dismiss() }
+        debugLogDialog = null
+        debugLogButtonView?.let { v ->
+            runCatching { windowManager.removeViewImmediate(v) }
+                .onFailure { runCatching { windowManager.removeView(v) } }
+        }
+        debugLogButtonView = null
+        debugLogButtonParams = null
         refreshOcclusionSnapshot()
     }
 
@@ -3450,6 +3607,7 @@ class FloatingOverlayService :
         mcCursorController?.destroy()
         mcCursorController = null
         clearControlWindows()
+        detachDebugLogButton()
         detachCursorModeToggle()
         detachToggleBall()
 

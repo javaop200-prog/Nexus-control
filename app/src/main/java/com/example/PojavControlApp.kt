@@ -7,6 +7,7 @@ import com.example.data.ProfileRepository
 import com.example.data.SettingsRepository
 import com.example.input.InputDispatcher
 import com.example.input.ShizukuBridge
+import com.example.util.LogBuffer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,6 +36,7 @@ class PojavControlApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        installUncaughtExceptionHook()
         container = AppContainer(this)
         try {
             container.shizukuBridge.register()
@@ -95,6 +97,14 @@ class PojavControlApp : Application() {
                         Log.e(TAG, "Null state applying settings update", e)
                     }
                 }
+        }
+    }
+
+    private fun installUncaughtExceptionHook() {
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching { LogBuffer.log(throwable) }
+            previousHandler?.uncaughtException(thread, throwable)
         }
     }
 
