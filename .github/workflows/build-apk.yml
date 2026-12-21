@@ -86,7 +86,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          KEYSTORE_PATH="./debug.keystore"
+          # Fixed, deterministic debug keystore committed to the repo so every debug build
+          # (local and GitHub Actions) signs with the identical certificate and APKs
+          # update in-place without requiring an uninstall.
+          KEYSTORE_PATH="./app/debug.keystore"
           KEYTOOL_BIN="${JAVA_HOME:+${JAVA_HOME}/bin/keytool}"
           if [ -z "$KEYTOOL_BIN" ] || [ ! -x "$KEYTOOL_BIN" ]; then
             KEYTOOL_BIN="$(command -v keytool || true)"
@@ -97,28 +100,19 @@ jobs:
           fi
 
           if [ -n "${DEBUG_KEYSTORE_BASE64:-}" ]; then
-            echo "Decoding debug keystore from GitHub Secret DEBUG_KEYSTORE_BASE64."
+            echo "Overriding committed debug keystore with GitHub Secret DEBUG_KEYSTORE_BASE64."
             printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
             SIGNING_SOURCE="GitHub Secret (DEBUG_KEYSTORE_BASE64)"
+          elif [ -f "./app/debug.keystore.base64" ] && [ -s "./app/debug.keystore.base64" ]; then
+            echo "Decoding repository app/debug.keystore.base64 for consistent signing."
+            tr -d '[:space:]' < "./app/debug.keystore.base64" | base64 --decode > "$KEYSTORE_PATH"
+            SIGNING_SOURCE="Repository app/debug.keystore.base64"
           elif [ -f "$KEYSTORE_PATH" ] && [ -s "$KEYSTORE_PATH" ]; then
-            echo "Existing debug.keystore found; reusing it."
-            SIGNING_SOURCE="Existing debug.keystore"
-          elif [ -f "./debug.keystore.base64" ] && [ -s "./debug.keystore.base64" ]; then
-            echo "GitHub Secret DEBUG_KEYSTORE_BASE64 is not set; decoding repository debug.keystore.base64 for consistent signing."
-            tr -d '[:space:]' < "./debug.keystore.base64" | base64 --decode > "$KEYSTORE_PATH"
-            SIGNING_SOURCE="Repository debug.keystore.base64"
+            echo "Committed app/debug.keystore found; reusing the deterministic debug keystore."
+            SIGNING_SOURCE="Committed app/debug.keystore"
           else
-            echo "::warning::DEBUG_KEYSTORE_BASE64 secret not set and no existing debug keystore found. Generating a temporary debug keystore (updates will require uninstall if signing key changes)."
-            "$KEYTOOL_BIN" -genkeypair \
-              -keystore "$KEYSTORE_PATH" \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
-            SIGNING_SOURCE="Temporary generated debug keystore"
+            echo "::error::No debug keystore available (committed app/debug.keystore missing and DEBUG_KEYSTORE_BASE64 not set). Refusing to generate a random temporary keystore, which would break APK updates."
+            exit 1
           fi
 
           if [ ! -f "$KEYSTORE_PATH" ] || [ ! -s "$KEYSTORE_PATH" ]; then

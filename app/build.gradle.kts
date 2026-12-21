@@ -49,7 +49,9 @@ android {
       keyPassword = System.getenv("KEY_PASSWORD")
     }
     create("debugConfig") {
-      storeFile = file("${rootDir}/debug.keystore")
+      // Fixed, deterministic debug keystore shared by local builds and GitHub Actions so
+      // every debug APK carries the identical signature and updates in-place (no uninstall).
+      storeFile = file("${rootDir}/app/debug.keystore")
       storePassword = "android"
       keyAlias = "androiddebugkey"
       keyPassword = "android"
